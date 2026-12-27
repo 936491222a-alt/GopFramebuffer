@@ -21,6 +21,8 @@
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <libkern/c++/OSData.h>
@@ -31,7 +33,6 @@
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/OSKextLib.h>
-#include <kern/thread.h>
 #endif
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -61,6 +62,7 @@ extern "C" void native_legacy_retirement_observed(IOService *);
 // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
 // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU).
 extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+extern "C" bool native_gop_gpu_withdraw(IOService *presenter,void *display) __attribute__((weak_import));
 // Optional board GPU DCVS demand hint when a direct-scanout swap enters a producer fence wait.
 extern "C" void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
 // Optional board hardware DPU VBlank IRQ hooks.
@@ -342,9 +344,11 @@ extern "C" IOReturn sheng_backlight_set_level(int32_t level_q16) __attribute__((
 extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t nits_q16) __attribute__((weak_import));
 // Panel power/blank state exported for TouchProbe: 0 = panel on, 1 = panel off or blanked.
 extern "C" {volatile uint32_t native_legacy_panel_off=0;}
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 static bool gPanelBlanked=false;
 extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
-extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -571,6 +575,128 @@ class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
 static IOLock *gSnapshotLock=nullptr;
 extern "C" void native_legacy_direct_snapshot(void);
+// Canonical PM standby lock hierarchy:
+//   workLoopGate -> gStandbyNotifyLock -> gBlankIntentLock -> lifecycleLock
+// Blocking sheng_display_standby_wait_awake() executes strictly off-gate and outside all locks.
+static void standbySpinWait() {
+#ifdef KERNEL
+    IOSleep(1);
+#else
+    std::this_thread::yield();
+#endif
+}
+struct StandbySpinGuard {
+    uint32_t &lock;
+    explicit StandbySpinGuard(uint32_t &word):lock(word) {
+        while(__atomic_exchange_n(&lock,1u,__ATOMIC_ACQUIRE))standbySpinWait();
+    }
+    ~StandbySpinGuard(){__atomic_store_n(&lock,0u,__ATOMIC_RELEASE);}
+    StandbySpinGuard(const StandbySpinGuard &)=delete;
+    StandbySpinGuard &operator=(const StandbySpinGuard &)=delete;
+};
+static void *currentThreadToken() {
+#ifdef KERNEL
+    return reinterpret_cast<void *>(current_thread());
+#else
+    static thread_local char token;
+    return &token;
+#endif
+}
+struct ActiveThreadSet {
+    static constexpr unsigned kMax=16u;
+    void *slots[kMax];
+    uint32_t overflow;
+    void enter(void *tok,int &outSlot) {
+        outSlot=-1;
+        for(unsigned i=0;i<kMax;++i) {
+            void *expected=nullptr;
+            if(__atomic_compare_exchange_n(&slots[i],&expected,tok,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
+                outSlot=int(i);
+                return;
+            }
+        }
+        __atomic_add_fetch(&overflow,1u,__ATOMIC_ACQ_REL);
+    }
+    void leave(int slot) {
+        if(slot>=0)__atomic_store_n(&slots[slot],nullptr,__ATOMIC_RELEASE);
+        else __atomic_sub_fetch(&overflow,1u,__ATOMIC_ACQ_REL);
+    }
+    bool contains(void *tok) const {
+        if(__atomic_load_n(&overflow,__ATOMIC_ACQUIRE)!=0u)return true;
+        for(unsigned i=0;i<kMax;++i) {
+            if(__atomic_load_n(&slots[i],__ATOMIC_ACQUIRE)==tok)return true;
+        }
+        return false;
+    }
+};
+static uint32_t gBlankIntentLock=0;
+static IOLock *gStandbyNotifyLock=nullptr;
+static IOLock *standbyNotifyLock() {
+    IOLock *lock=__atomic_load_n(&gStandbyNotifyLock,__ATOMIC_ACQUIRE);
+    if(lock)return lock;
+    IOLock *fresh=IOLockAlloc();
+    if(!fresh)return nullptr;
+    IOLock *expected=nullptr;
+    if(__atomic_compare_exchange_n(&gStandbyNotifyLock,&expected,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+        return fresh;
+    IOLockFree(fresh);
+    return expected;
+}
+static uint64_t gNextDisplayId=0;
+static uint64_t gBlankIntentOwner=0;
+static uint64_t gBlankIntentEpoch=0;
+static uint64_t gAwakeStandbyEpoch=0;
+static bool gBlankIntentStandbyOff=false;
+static bool gPhysicalStandbyOff=false;
+static bool gStandbyEntryPending=false;
+static uint32_t gPhysicalWakeInFlight=0;
+static uint32_t gActiveGpuPresenters=0;
+static inline bool standbyHardwareBarriersActive() {
+    return __atomic_load_n(&gPhysicalWakeInFlight,__ATOMIC_SEQ_CST)!=0u;
+}
+// Generation-cookie + in-flight drain protocol for external HW VBlank callbacks (M8).
+static uint32_t gVblankLock=0,gVblankInFlight=0;
+static uint64_t gNextVblankOwnerId=0,gVblankOwner=0;
+static IOInterruptEventSource *gVblankSource=nullptr;
+static void hwVblankCallbackCookie(void *cookie) {
+    const uint64_t id=reinterpret_cast<uintptr_t>(cookie);
+    if(!id)return;
+    __atomic_add_fetch(&gVblankInFlight,1u,__ATOMIC_SEQ_CST);
+    if(__atomic_load_n(&gVblankOwner,__ATOMIC_SEQ_CST)==id) {
+        if(auto *src=__atomic_load_n(&gVblankSource,__ATOMIC_ACQUIRE))
+            src->interruptOccurred(nullptr,nullptr,0);
+    }
+    __atomic_sub_fetch(&gVblankInFlight,1u,__ATOMIC_SEQ_CST);
+}
+static void revokeVblankLocked() {
+    __atomic_store_n(&gVblankOwner,0ull,__ATOMIC_SEQ_CST);
+    if(&sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);
+    if(&sheng_dpu_vblank_register)sheng_dpu_vblank_register(nullptr,nullptr);
+    while(__atomic_load_n(&gVblankInFlight,__ATOMIC_SEQ_CST))standbySpinWait();
+    __atomic_store_n(&gVblankSource,nullptr,__ATOMIC_RELEASE);
+}
+static uint64_t installVblank(IOInterruptEventSource *source) {
+    StandbySpinGuard guard(gVblankLock);
+    if(!&sheng_dpu_vblank_register || !source || gNextVblankOwnerId==UINTPTR_MAX)return 0;
+    if(__atomic_load_n(&gVblankOwner,__ATOMIC_ACQUIRE))revokeVblankLocked();
+    const uint64_t id=++gNextVblankOwnerId;
+    __atomic_store_n(&gVblankSource,source,__ATOMIC_RELEASE);
+    __atomic_store_n(&gVblankOwner,id,__ATOMIC_SEQ_CST);
+    if(sheng_dpu_vblank_register(hwVblankCallbackCookie,reinterpret_cast<void *>(uintptr_t(id)))==0)return id;
+    revokeVblankLocked();
+    return 0;
+}
+static void removeVblank(uint64_t id) {
+    StandbySpinGuard guard(gVblankLock);
+    if(id && __atomic_load_n(&gVblankOwner,__ATOMIC_ACQUIRE)==id)revokeVblankLocked();
+}
+static bool armVblankFor(uint64_t id,bool enable) {
+    if(!id || !&sheng_dpu_vblank_arm)return false;
+    StandbySpinGuard guard(gVblankLock);
+    if(__atomic_load_n(&gVblankOwner,__ATOMIC_ACQUIRE)!=id)return false;
+    sheng_dpu_vblank_arm(enable);
+    return true;
+}
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
     IOMemoryMap *bootMapping=nullptr;
@@ -673,6 +799,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // swap releases the frame shown before it, whose copy has finished (transferred held this one back); the offered frame itself stays
     // in use until the next swap retires, so the compositor never writes a frame the GPU is still reading.
     bool gpuRetired=false;
+    IOService *gpuPresenter;        // no initializer: zero-allocated by IOKit
+    bool gpuDelivered;              // no initializer: zero-allocated by IOKit
+    bool gpuPrevShadowValid;        // no initializer: zero-allocated by IOKit
+    bool gpuBypassNext;             // no initializer: zero-allocated by IOKit
+    bool hasActiveGpuPresenter() const {
+        return gpuPresenter!=nullptr || __atomic_load_n(&gActiveGpuPresenters,__ATOMIC_SEQ_CST)!=0u;
+    }
     // How a half-float surface is encoded (boot-arg fb-half=2: values already sRGB-encoded), as the GPU client converts it.
     static uint32_t halfOfferFormat() {
         unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));
@@ -823,7 +956,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return anchor;
     }
     bool mlIsLiveRequest(const OriginalLegacySwapRequest *r) const {
-        return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest || r==pendingSwapRequest());
+        return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest ||
+                     isConfirmedDeferred(r) || r==pendingSwapRequest());
     }
     bool mlIsValidated(const OriginalLegacySwapRequest *request) const {
         if(!ml || !request)return false;
@@ -1023,6 +1157,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         ml->pendingActiveCount=0u;
     }
     bool isSlotPinned(int k) const {
+        if(k>=0 && k<32 && (unconfirmedSlotMask & (1u<<unsigned(k))))return true;
         if(k==shownSlot || k==pendingSlot || k==stagedSlot || snapshotPin.isPinnedSlot(k))return true;
         if(!ml)return false;
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
@@ -1075,10 +1210,37 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
     Taken takenSwaps[8];   // no initializer: zero-allocated by IOKit, cleared in startDirect/cancelSwapsAfterTimeout/stop
     uint64_t takeSeq=0;
+    struct ConfirmedDeferred { const OriginalLegacySwapRequest *request; uint64_t confirmedTime; };
+    ConfirmedDeferred confirmedDeferred[4]; // no initializer: zero-allocated by IOKit
+    uint32_t unconfirmedSlotMask;           // no initializer: zero-allocated by IOKit
+    bool isConfirmedDeferred(const OriginalLegacySwapRequest *request) const {
+        if(!request)return false;
+        for(const auto &e:confirmedDeferred)if(e.request==request)return true;
+        return false;
+    }
+    void saveConfirmedDeferred(const OriginalLegacySwapRequest *request,uint64_t confirmedTime) {
+        if(!request)return;
+        for(auto &e:confirmedDeferred)if(e.request==request){e.confirmedTime=confirmedTime;return;}
+        for(auto &e:confirmedDeferred)if(!e.request){e={request,confirmedTime};return;}
+        confirmedDeferred[0]={request,confirmedTime};
+    }
+    bool takeConfirmedDeferred(const OriginalLegacySwapRequest *request,uint64_t *outTime) {
+        if(!request)return false;
+        for(auto &e:confirmedDeferred) {
+            if(e.request==request) {
+                if(outTime)*outTime=e.confirmedTime;
+                e={};
+                return true;
+            }
+        }
+        return false;
+    }
     uint64_t take(const OriginalLegacySwapRequest *request) {
         for(const Taken &t:takenSwaps)if(t.request==request)return t.seq;
-        for(Taken &t:takenSwaps)if(!t.request){t={request,++takeSeq};return t.seq;}
-        takenSwaps[0]={request,++takeSeq};return takenSwaps[0].seq;
+        uint64_t seq=++takeSeq;
+        if(!seq)seq=++takeSeq;
+        for(Taken &t:takenSwaps)if(!t.request){t={request,seq};return t.seq;}
+        takenSwaps[0]={request,seq};return takenSwaps[0].seq;
     }
     void untake(const OriginalLegacySwapRequest *request) {
         for(Taken &t:takenSwaps)if(t.request==request)t={};
@@ -1186,11 +1348,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOInterruptEventSource *fenceWakeSource=nullptr;
     bool directOn=false,directBoot=true;
     IOInterruptEventSource *vblankWakeSource; // no initializer: zero-allocated by IOKit
+    uint64_t vblankOwnerId;                   // no initializer: zero-allocated by IOKit
     bool gopHwVblank;                         // no initializer: zero-allocated by IOKit
-    static void hwVblankCallback(void *ctx) {
-        auto *d=static_cast<NativeLegacyDisplay *>(ctx);
-        if(d && d->vblankWakeSource)d->vblankWakeSource->interruptOccurred(nullptr,nullptr,0);
-    }
     static void hwVblankFired(OSObject *owner,IOInterruptEventSource *,int) {
         static_cast<NativeLegacyDisplay *>(owner)->hwVblankTick();
     }
@@ -1198,7 +1357,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
         const uint64_t now=hwTs?hwTs:mach_absolute_time();
         if(gopVsyncPll)vsyncPllAnchor=now;
-        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}
+        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;wakePollArmed=false;latchTick();}
         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
             native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
             native_legacy_vsync_observed(1,vsyncHz);
@@ -1212,8 +1371,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(vsyncTimer)vsyncTimer->cancelTimeout();
             native_legacy_vsync_observed(2,vsyncHz);
         }
-        if(!vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
-            sheng_dpu_vblank_arm(false);
+        if(!vsyncWanted() && !latchRequest) {
+            (void)armVblankFor(vblankOwnerId,false);
         }
     }
     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
@@ -1308,8 +1467,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
         const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
         if(ops) {
+            bool physOff=false;
+            { StandbySpinGuard guard(gBlankIntentLock); physOff=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff; }
+            const bool startReady=!panelPowerOff && !standbyRequested && !systemSleepingNow() && !physOff &&
+                                  (!&sheng_display_standby_mmio_ready || sheng_display_standby_mmio_ready());
             uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
-            if(ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
+            if(startReady && ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
                 backendActive=true;
             }
         }
@@ -1389,6 +1552,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         clearStaged();
         pendingE1={};
         latchCoarseWake=false;
+        latchSuspended=false;
+        latchLateLogged=false;
+        unconfirmedSlotMask=0u;
+        for(auto &cd:confirmedDeferred)cd={};
+        bool physOff=false;
+        { StandbySpinGuard guard(gBlankIntentLock); physOff=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff; }
+        if(systemSleepingNow() || physOff)displayAwakeConfirmed=false;
+        else if(&sheng_display_standby_mmio_ready)displayAwakeConfirmed=displayMmioReady();
         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
         directOn=true;
         __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);
@@ -1409,7 +1580,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         auto beginAction=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
             auto *a=static_cast<BeginArgs *>(a0);
             NativeLegacyDisplay *d=a->display;
-            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;
+            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride || d->hasActiveGpuPresenter())return kIOReturnSuccess;
             PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);
             IOMemoryDescriptor *source=nullptr;
             if(d->ml) {
@@ -1496,7 +1667,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                             : ops->present(ops->context,&layer,1u,fastFlip,nullptr))) {
                         lastBackendLayout=fl;
                         hasBackendLayout=true;
-                        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+                        if(gopHwVblank && displayMmioReady())(void)armVblankFor(vblankOwnerId,true);
                         return;
                     }
                     hasBackendLayout=false;
@@ -1860,13 +2031,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
         const bool useIrq=gopFenceIrq && known && fenceCaptured && fenceWakeSource && &native_adreno_arm_display_watch;
-        if(useIrq) {
+        if(useIrq && fenceTimer) {
             const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
             fenceWatchArmed=true;
             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
             fenceTimer->setTimeoutUS(12000);
         } else if(fenceTimer) {
             fenceTimer->setTimeoutUS(200);
+        } else {
+            disarmFenceWatch();
         }
         return false;
     }
@@ -2038,13 +2211,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
         const bool useIrq=gopFenceIrq && known && fenceCaptured && fenceWakeSource && &native_adreno_arm_display_watch;
-        if(useIrq) {
+        if(useIrq && fenceTimer) {
             const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
             fenceWatchArmed=true;
             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
             fenceTimer->setTimeoutUS(12000);
-        } else {
+        } else if(fenceTimer) {
             fenceTimer->setTimeoutUS(200);
+        } else {
+            disarmFenceWatch();
         }
         return false;
     }
@@ -2076,6 +2251,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             clearStaged();
             transferred=false;
             kickSwapQueue();
+            return;
+        }
+        const WakeStatus ws=waitDisplayAwake();
+        if(ws!=WakeStatus::Ready) {
+            transferred=true;
+            if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
             return;
         }
         const OriginalLegacySwapRequest *request=stagedRequest;
@@ -2127,7 +2308,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void tryStageNext() {
         if(ml)return;
         if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass)return;
-        if(!logicalPM || !bootMapping || !primary)return;
+        if(!logicalPmReady() || !bootMapping || !primary)return;
+        if(panelPowerOff || standbyRequested || systemSleepingNow() || !displayMmioReady())return;
         const OriginalLegacySwapRequest *next=firstUntaken();
         if(!next || !isValidated(next))return;
         if(presentNotDue(next))return;
@@ -2160,6 +2342,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         advanceStagedFence();
     }
     void armLatchTimer(bool initial) {
+        wakePollArmed=false;
+        wakePollAttempts=0;
+        latchSuspended=false;
+        latchLateLogged=false;
         if(!latchTimer)return;
         if(!gopVsyncPll) {
             latchCoarseWake=false;
@@ -2193,7 +2379,23 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
     void latchTick() {
+        // Dispatch armed deferred-wake polling before latch processing so a failed wake
+        // cannot strand latchRequest inside an unreachable branch (M1).
+        if(wakePollArmed) {
+            wakePollTick();
+            return;
+        }
         if(!latchRequest)return;
+        if(systemSleepingNow() || !displayMmioReady()) {
+            latchSuspended=true;
+            (void)armWakePoll();
+            return;
+        }
+        if(latchSuspended) {
+            latchSuspended=false;
+            latchLateLogged=false;
+            latchStart=mach_absolute_time();
+        }
         const uint64_t latchNow=mach_absolute_time();
         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
         const bool late=ns>=50000000ull;
@@ -2222,7 +2424,23 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
-        if(pending && !late){armLatchTimer(false);return;}
+        if(pending) {
+            if(!late){armLatchTimer(false);return;}
+            // Never promote or retire an unconfirmed latch after >50 ms (B3): keep shown/pending
+            // slots pinned until hardware confirms the flip clears or cancellation marks them unconfirmed.
+            periodEst.spanCount=0;
+            lastConfirmedLatchAbs=0;
+            if(!latchLateLogged) {
+                latchLateLogged=true;
+                native_legacy_direct[3]=native_legacy_direct[3]+1;
+                if(phase1){Phase1Write update;obsInc(3);lastConfirmedLatchUs=0;}
+            }
+            if(latchTimer)latchTimer->setTimeoutUS(1000);
+            return;
+        }
+        latchSuspended=false;
+        latchLateLogged=false;
+        unconfirmedSlotMask=0u;
         if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
             ++latchCoarseOvershoots;
             __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
@@ -2358,7 +2576,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(snapshotPin.deferRetireIfNeeded(request,confirmedTime,prevShown,shownSlot,wouldReturn))return;
         }
         if(!retireSwap(request,true,confirmedTime)) {
-            removeValidated(request);
+            // Preserve confirmed requests displaced by a priority swap so delayed retirement
+            // still runs once they return to the family head (M7).
+            if(retirementEnabled(true))saveConfirmedDeferred(request,confirmedTime);
+            else removeValidated(request);
             if(stagedRequest) {
                 if(stagedReady)flipStagedNow();
                 return;
@@ -2431,8 +2652,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void armVsync() {
         if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
-        if(gopHwVblank && &sheng_dpu_vblank_arm) {
-            sheng_dpu_vblank_arm(true);
+        bool physOff=false;
+        { StandbySpinGuard guard(gBlankIntentLock); physOff=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff; }
+        const bool hwReady=!panelPowerOff && !standbyRequested && !systemSleepingNow() && !physOff && displayMmioReady();
+        if(gopHwVblank && hwReady && armVblankFor(vblankOwnerId,true)) {
             uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
             vsyncTimer->wakeAtTime(mach_absolute_time()+wd);
         } else {
@@ -2490,9 +2713,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             vblankWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::hwVblankFired);
             if(vblankWakeSource && loop->addEventSource(vblankWakeSource)==kIOReturnSuccess) {
                 vblankWakeSource->enable();
-                if(sheng_dpu_vblank_register(&NativeLegacyDisplay::hwVblankCallback,this)==0) {
+                const uint64_t vbId=installVblank(vblankWakeSource);
+                if(vbId) {
+                    __atomic_store_n(&vblankOwnerId,vbId,__ATOMIC_RELEASE);
                     gopHwVblank=true;
                 } else {
+                    vblankWakeSource->disable();
                     loop->removeEventSource(vblankWakeSource);
                     OSSafeReleaseNULL(vblankWakeSource);
                 }
@@ -2506,7 +2732,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         },this);
     }
     void stopVsync() {
-        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);
+        removeVblank(__atomic_exchange_n(&vblankOwnerId,0ull,__ATOMIC_ACQ_REL));
+        gopHwVblank=false;
+        if(vblankWakeSource) {
+            vblankWakeSource->disable();
+            if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vblankWakeSource);
+            OSSafeReleaseNULL(vblankWakeSource);
+        }
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         if(!vsyncTimer)return;
@@ -2514,79 +2746,1116 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
         OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
     }
+    // PM standby lock-DAG and off-gate wake serialization state (all zero-initialized by IOKit).
+    static constexpr uint32_t kLifeIdle=0u,kLifeStarting=1u,kLifeActive=2u,kLifeStopping=3u,kLifeStopped=4u;
+    static constexpr IOReturn kPmAsyncAckUs=3000000;
+    static constexpr unsigned kMaxWakePollAttempts=150u;
+    uint64_t displayId;             // no initializer: zero-allocated by IOKit
+    uint64_t startupGen;            // no initializer: zero-allocated by IOKit
+    uint64_t blankIntentSeq;        // no initializer: zero-allocated by IOKit
+    uint32_t lifecycleLock;         // no initializer: zero-allocated by IOKit
+    uint32_t lifecycleState;        // no initializer: zero-allocated by IOKit
+    bool primarySingletonClaimed;   // no initializer: zero-allocated by IOKit
+    bool blankIntentRevoked;        // no initializer: zero-allocated by IOKit
+    bool panelPowerOff;             // no initializer: zero-allocated by IOKit
+    bool standbyRequested;          // no initializer: zero-allocated by IOKit
+    bool displayAwakeConfirmed;     // no initializer: zero-allocated by IOKit
+    bool notifyOnlyWakePending;     // no initializer: zero-allocated by IOKit
+    bool wakePollArmed;             // no initializer: zero-allocated by IOKit
+    unsigned wakePollAttempts;      // no initializer: zero-allocated by IOKit
+    bool latchSuspended;            // no initializer: zero-allocated by IOKit
+    bool latchLateLogged;           // no initializer: zero-allocated by IOKit
+    bool stopDetachPending;         // no initializer: zero-allocated by IOKit
+    bool pmTransitionClosing;       // no initializer: zero-allocated by IOKit
+    bool pmStopping;                // no initializer: zero-allocated by IOKit
+    bool asyncStopPending;          // no initializer: zero-allocated by IOKit
+    IOTimerEventSource *wakeTimer;  // no initializer: zero-allocated by IOKit
+    thread_call_t asyncStopCall;    // no initializer: zero-allocated by IOKit
+    IOService *deferredStopProvider;// no initializer: zero-allocated by IOKit
+    thread_call_t standbyEntryCall; // no initializer: zero-allocated by IOKit
+    uint32_t standbyEntryInFlight;  // no initializer: zero-allocated by IOKit
+    uint64_t standbyEntryGen;       // no initializer: zero-allocated by IOKit
+    uint64_t standbyEntryEpoch;     // no initializer: zero-allocated by IOKit
+    void *standbyEntryThread;       // no initializer: zero-allocated by IOKit
+    uint32_t pmOffWaiters;          // no initializer: zero-allocated by IOKit
+    ActiveThreadSet pmOffThreads;   // no initializer: zero-allocated by IOKit
+    uint32_t pmOffPendingAcks;      // no initializer: zero-allocated by IOKit
+    uint64_t pmOffAckEpoch;         // no initializer: zero-allocated by IOKit
+    thread_call_t pmWakeCall;       // no initializer: zero-allocated by IOKit
+    uint32_t pmWakeInFlight;        // no initializer: zero-allocated by IOKit
+    uint32_t pmWakeWaiters;         // no initializer: zero-allocated by IOKit
+    uint64_t pmWakeGen;             // no initializer: zero-allocated by IOKit
+    uint64_t pmWakeEpoch;           // no initializer: zero-allocated by IOKit
+    uint32_t pmWakePendingAcks;     // no initializer: zero-allocated by IOKit
+    uint64_t pmWakeAckEpoch;        // no initializer: zero-allocated by IOKit
+    ActiveThreadSet pmWakeThreads;  // no initializer: zero-allocated by IOKit
+    uint32_t pmActiveCalls;         // no initializer: zero-allocated by IOKit
+    ActiveThreadSet pmActiveThreads;// no initializer: zero-allocated by IOKit
+    uint32_t pmReadyToAck;          // no initializer: zero-allocated by IOKit
+    bool logicalPmReady() const { return __atomic_load_n(&logicalPM,__ATOMIC_ACQUIRE); }
+    bool isStoppingOrStopped() const {
+        const uint32_t s=__atomic_load_n(&lifecycleState,__ATOMIC_ACQUIRE);
+        return s==kLifeStopping || s==kLifeStopped;
+    }
+    bool ownsBlankIntentLocked() const {
+        return primarySingletonClaimed && primary && !blankIntentRevoked &&
+               __atomic_load_n(&gBlankIntentOwner,__ATOMIC_ACQUIRE)==displayId;
+    }
+    bool isBlankIntentAuthorized() const {
+        StandbySpinGuard guard(gBlankIntentLock);
+        return ownsBlankIntentLocked();
+    }
+    bool systemSleepingNow() const {
+        return &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE)!=0u;
+    }
+    struct PmCallGuard {
+        NativeLegacyDisplay *display=nullptr;
+        int threadSlot=-1;
+        bool admitted=false;
+        bool canUseLogicalPm=false;
+        explicit PmCallGuard(NativeLegacyDisplay *d) {
+            if(!d)return;
+            {
+                StandbySpinGuard lguard(d->lifecycleLock);
+                if(d->logicalPmReady() && !d->pmStopping) {
+                    __atomic_add_fetch(&d->pmActiveCalls,1u,__ATOMIC_SEQ_CST);
+                    admitted=true;
+                    canUseLogicalPm=true;
+                }
+            }
+            if(admitted) {
+                display=d;
+                d->pmActiveThreads.enter(currentThreadToken(),threadSlot);
+            }
+        }
+        ~PmCallGuard() {
+            if(!admitted || !display)return;
+            display->pmActiveThreads.leave(threadSlot);
+            __atomic_sub_fetch(&display->pmActiveCalls,1u,__ATOMIC_SEQ_CST);
+        }
+        PmCallGuard(const PmCallGuard &)=delete;
+        PmCallGuard &operator=(const PmCallGuard &)=delete;
+    };
+    bool ensurePmCalloutsAllocated() {
+        if(!__atomic_load_n(&standbyEntryCall,__ATOMIC_ACQUIRE)) {
+            if(thread_call_t cand=thread_call_allocate(&NativeLegacyDisplay::standbyEntryEntry,this)) {
+                bool installed=false;
+                {
+                    StandbySpinGuard lguard(lifecycleLock);
+                    if(!standbyEntryCall){__atomic_store_n(&standbyEntryCall,cand,__ATOMIC_RELEASE);installed=true;}
+                }
+                if(!installed)thread_call_free(cand);
+            }
+        }
+        if(!__atomic_load_n(&pmWakeCall,__ATOMIC_ACQUIRE)) {
+            if(thread_call_t cand=thread_call_allocate(&NativeLegacyDisplay::pmWakeEntry,this)) {
+                bool installed=false;
+                {
+                    StandbySpinGuard lguard(lifecycleLock);
+                    if(!pmWakeCall){__atomic_store_n(&pmWakeCall,cand,__ATOMIC_RELEASE);installed=true;}
+                }
+                if(!installed)thread_call_free(cand);
+            }
+        }
+        if(!__atomic_load_n(&asyncStopCall,__ATOMIC_ACQUIRE)) {
+            if(thread_call_t cand=thread_call_allocate(&NativeLegacyDisplay::asyncStopFinalizeEntry,this)) {
+                bool installed=false;
+                {
+                    StandbySpinGuard lguard(lifecycleLock);
+                    if(!asyncStopCall){__atomic_store_n(&asyncStopCall,cand,__ATOMIC_RELEASE);installed=true;}
+                }
+                if(!installed)thread_call_free(cand);
+            }
+        }
+        return __atomic_load_n(&standbyEntryCall,__ATOMIC_ACQUIRE)!=nullptr &&
+               __atomic_load_n(&pmWakeCall,__ATOMIC_ACQUIRE)!=nullptr &&
+               __atomic_load_n(&asyncStopCall,__ATOMIC_ACQUIRE)!=nullptr;
+    }
+    bool admitStandbyWorkerLifeLocked(uint64_t myGen,uint64_t myEpoch,thread_call_t *outEnterCall) {
+        if(outEnterCall)*outEnterCall=nullptr;
+        if(pmTransitionClosing || !standbyEntryCall)return false;
+        __atomic_store_n(&standbyEntryEpoch,myEpoch,__ATOMIC_RELEASE);
+        if(__atomic_load_n(&standbyEntryInFlight,__ATOMIC_ACQUIRE)==0u) {
+            __atomic_store_n(&standbyEntryGen,myGen?myGen:__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE);
+            __atomic_store_n(&standbyEntryInFlight,1u,__ATOMIC_RELEASE);
+            if(outEnterCall)*outEnterCall=standbyEntryCall;
+        }
+        return true;
+    }
+    bool admitPmWakeWorkerLifeLocked(uint64_t myGen,uint64_t myBlankEpoch,thread_call_t *outEnterCall) {
+        if(outEnterCall)*outEnterCall=nullptr;
+        if(pmTransitionClosing || !pmWakeCall)return false;
+        __atomic_store_n(&pmWakeEpoch,myBlankEpoch,__ATOMIC_RELEASE);
+        if(__atomic_load_n(&pmWakeInFlight,__ATOMIC_ACQUIRE)==0u) {
+            __atomic_store_n(&pmWakeGen,myGen?myGen:__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE);
+            __atomic_store_n(&pmWakeInFlight,1u,__ATOMIC_RELEASE);
+            if(outEnterCall)*outEnterCall=pmWakeCall;
+        }
+        return true;
+    }
+    void enterAdmittedWorker(thread_call_t call) {
+        if(!call)return;
+        retain();
+        if(thread_call_enter(call))release();
+    }
+    bool canDispatchPmCallbacks() {
+        IOWorkLoop *loop=getWorkLoop();
+        void *token=currentThreadToken();
+        return !(loop && loop->inGate()) && !pmWakeThreads.contains(token) && !pmOffThreads.contains(token);
+    }
+    void promotePmAcksLocked(uint32_t &pending) {
+        if(!pending)return;
+        pmReadyToAck+=pending;
+        pending=0u;
+    }
+    void flushReadyPmAcksOffGate() {
+        unsigned retries=0;
+        for(;;) {
+            bool closing=false;
+            bool haveOne=false;
+            {
+                StandbySpinGuard lguard(lifecycleLock);
+                closing=pmTransitionClosing;
+                if(!logicalPmReady()) {
+                    pmReadyToAck=0u;
+                    return;
+                }
+                if(pmReadyToAck) {
+                    pmReadyToAck-=1u;
+                    haveOne=true;
+                }
+            }
+            if(!haveOne)return;
+            // Account for each acknowledgement individually so a submission failure
+            // (e.g. kIOReturnNoMemory) restores debt instead of dropping it before PMstop() (M4).
+            const IOReturn ar=acknowledgeSetPowerState();
+            if(ar==kIOReturnSuccess) {
+                retries=0;
+                continue;
+            }
+            {
+                StandbySpinGuard lguard(lifecycleLock);
+                pmReadyToAck+=1u;
+            }
+            const unsigned maxRetries=closing?16u:3u;
+            if(++retries>=maxRetries) {
+                IOLog("NativeLegacyDisplay: acknowledgeSetPowerState failed (%d) after %u retries\n",int(ar),retries);
+                return;
+            }
+            standbySpinWait();
+        }
+    }
+    void scheduleOrFlushReadyPmAcks(bool callerFlushesOffGate) {
+        if(callerFlushesOffGate)return;
+        if(canDispatchPmCallbacks()) {
+            flushReadyPmAcksOffGate();
+            return;
+        }
+        thread_call_t enterCall=nullptr;
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            const uint64_t curEpoch=__atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE);
+            StandbySpinGuard lguard(lifecycleLock);
+            if(pmReadyToAck && !pmTransitionClosing) {
+                (void)admitStandbyWorkerLifeLocked(__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE),curEpoch,&enterCall);
+            }
+        }
+        enterAdmittedWorker(enterCall);
+    }
+    bool armWakePoll() {
+        IOTimerEventSource *timer=latchTimer?latchTimer:wakeTimer;
+        if(!timer) {
+            wakePollArmed=false;
+            return false;
+        }
+        wakePollArmed=true;
+        timer->setTimeoutUS(10000);
+        return true;
+    }
+    static void wakeFired(OSObject *owner,IOTimerEventSource *) {
+        static_cast<NativeLegacyDisplay *>(owner)->wakePollTick();
+    }
+    void resumeAfterWake() {
+        wakePollAttempts=0;
+        if(isStoppingOrStopped() || !isBlankIntentAuthorized())return;
+        if(latchRequest){latchTick();return;}
+        if(stagedRequest && stagedReady){flipStagedNow();return;}
+        if(!transferred && pendingSwapRequest())kickSwapQueue();
+    }
+    void wakePollTick() {
+        wakePollArmed=false;
+        if(isStoppingOrStopped() || !isBlankIntentAuthorized())return;
+        if(panelPowerOff || standbyRequested)return;
+        if(systemSleepingNow()) {
+            // Do not burn retry budget while the system itself is asleep.
+            if(latchRequest || stagedRequest || pendingSwapRequest())(void)armWakePoll();
+            return;
+        }
+        if(!displayAwakeConfirmed && __atomic_load_n(&pmWakeInFlight,__ATOMIC_ACQUIRE)!=0u) {
+            if(wakePollAttempts<kMaxWakePollAttempts) {
+                ++wakePollAttempts;
+                (void)armWakePoll();
+            } else {
+                IOLog("NativeLegacyDisplay: deferred wake timed out waiting for worker\n");
+            }
+            return;
+        }
+        if(latchRequest) {
+            if(displayMmioReady()){wakePollAttempts=0;latchTick();return;}
+            if(wakePollAttempts>=kMaxWakePollAttempts) {
+                IOLog("NativeLegacyDisplay: deferred wake retry cap reached with pending latch\n");
+                return;
+            }
+            ++wakePollAttempts;
+            const WakeStatus ws=waitDisplayAwake();
+            if(ws==WakeStatus::Ready){wakePollAttempts=0;latchTick();return;}
+            if(ws==WakeStatus::Deferred && !panelPowerOff)(void)armWakePoll();
+            return;
+        }
+        if(displayMmioReady())wakePollAttempts=0;
+        if(stagedRequest && stagedReady){flipStagedNow();return;}
+        if(!transferred && pendingSwapRequest())kickSwapQueue();
+    }
+    // Single off-gate choke point for blocking sheng_display_standby_wait_awake().
+    // Holds zero locks and runs off workLoopGate; serializes concurrent PM-off via gPhysicalWakeInFlight.
+    bool runPhysicalWakeOffGate(uint64_t expectedGen,uint64_t expectedBlankEpoch,bool *outAwake) {
+        if(outAwake)*outAwake=false;
+        if(!&sheng_display_standby_wait_awake)return false;
+        bool admitted=false;
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            const bool genOk=!expectedGen || __atomic_load_n(&startupGen,__ATOMIC_ACQUIRE)==expectedGen;
+            const bool epOk=!expectedBlankEpoch || __atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE)==expectedBlankEpoch;
+            if(genOk && epOk && ownsBlankIntentLocked() &&
+               !gStandbyEntryPending && !gBlankIntentStandbyOff && !systemSleepingNow()) {
+                __atomic_add_fetch(&gPhysicalWakeInFlight,1u,__ATOMIC_SEQ_CST);
+                admitted=true;
+            }
+        }
+        if(!admitted)return false;
+        int wakeSlot=-1;
+        pmWakeThreads.enter(currentThreadToken(),wakeSlot);
+        const bool awake=sheng_display_standby_wait_awake();
+        pmWakeThreads.leave(wakeSlot);
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            __atomic_sub_fetch(&gPhysicalWakeInFlight,1u,__ATOMIC_SEQ_CST);
+        }
+        if(outAwake)*outAwake=awake;
+        return true;
+    }
+    void completeStandbyOffOffGate(uint64_t expectedGen,uint64_t myEpoch) {
+        int offSlot=-1;
+        pmOffThreads.enter(currentThreadToken(),offSlot);
+        for(;;) {
+            while(standbyHardwareBarriersActive()) {
+                flushReadyPmAcksOffGate();
+                if((expectedGen && __atomic_load_n(&startupGen,__ATOMIC_ACQUIRE)!=expectedGen) ||
+                   __atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE)!=myEpoch) {
+                    goto finish_standby_off;
+                }
+                standbySpinWait();
+            }
+            if((expectedGen && __atomic_load_n(&startupGen,__ATOMIC_ACQUIRE)!=expectedGen) ||
+               __atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE)!=myEpoch)
+                break;
+            struct CommitArgs {
+                uint64_t expectedGen;
+                uint64_t myEpoch;
+                bool retry;
+                bool waitTeardownCommit;
+            } cargs={expectedGen,myEpoch,false,false};
+            auto commitAct=[](OSObject *owner,void *a0,void *,void *,void *) -> IOReturn {
+                auto *d=static_cast<NativeLegacyDisplay *>(owner);
+                auto *a=static_cast<CommitArgs *>(a0);
+                IOLock *lock=standbyNotifyLock();
+                if(!lock)return kIOReturnSuccess;
+                IOLockLock(lock);
+                bool notifyNow=false;
+                {
+                    StandbySpinGuard guard(gBlankIntentLock);
+                    const bool genOk=!a->expectedGen || __atomic_load_n(&d->startupGen,__ATOMIC_ACQUIRE)==a->expectedGen;
+                    const bool epOk=__atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE)==a->myEpoch;
+                    if(genOk && epOk && gStandbyEntryPending) {
+                        if(!d->ownsBlankIntentLocked()) {
+                            if(d->primarySingletonClaimed &&
+                               __atomic_load_n(&gBlankIntentOwner,__ATOMIC_ACQUIRE)==d->displayId)
+                                a->waitTeardownCommit=true;
+                        } else if(standbyHardwareBarriersActive()) {
+                            a->retry=true;
+                        } else {
+                            gStandbyEntryPending=false;
+                            __atomic_store_n(&d->notifyOnlyWakePending,false,__ATOMIC_RELEASE);
+                            if(&sheng_display_standby_notify)gPhysicalStandbyOff=true;
+                            notifyNow=true;
+                        }
+                    }
+                }
+                if(notifyNow && &sheng_display_standby_notify)sheng_display_standby_notify(true);
+                IOLockUnlock(lock);
+                return kIOReturnSuccess;
+            };
+            if(IOWorkLoop *loop=getWorkLoop())(void)loop->runAction(commitAct,this,&cargs);
+            else commitAct(this,&cargs,nullptr,nullptr,nullptr);
+            if(cargs.retry)continue;
+            if(cargs.waitTeardownCommit){standbySpinWait();continue;}
+            break;
+        }
+    finish_standby_off:
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            const uint64_t curEpoch=__atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE);
+            const bool pendingNow=gStandbyEntryPending;
+            StandbySpinGuard lguard(lifecycleLock);
+            if(pmOffPendingAcks &&
+               (!pendingNow || curEpoch!=myEpoch || pmOffAckEpoch!=curEpoch)) {
+                if(pmOffAckEpoch==myEpoch || pmOffAckEpoch!=curEpoch) {
+                    promotePmAcksLocked(pmOffPendingAcks);
+                }
+            }
+        }
+        flushReadyPmAcksOffGate();
+        pmOffThreads.leave(offSlot);
+    }
+    static void standbyEntryEntry(thread_call_param_t p0,thread_call_param_t) {
+        auto *d=static_cast<NativeLegacyDisplay *>(p0);
+        const uint64_t expectedGen=__atomic_load_n(&d->standbyEntryGen,__ATOMIC_ACQUIRE);
+        __atomic_store_n(&d->standbyEntryThread,currentThreadToken(),__ATOMIC_RELEASE);
+        for(;;) {
+            const uint64_t myEpoch=__atomic_load_n(&d->standbyEntryEpoch,__ATOMIC_ACQUIRE);
+            d->flushReadyPmAcksOffGate();
+            bool pending=false;
+            {
+                StandbySpinGuard guard(gBlankIntentLock);
+                pending=gStandbyEntryPending && d->ownsBlankIntentLocked() &&
+                    myEpoch==__atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE);
+            }
+            if(pending)d->completeStandbyOffOffGate(expectedGen,myEpoch);
+            StandbySpinGuard guard(d->lifecycleLock);
+            const bool genChanged=(expectedGen && __atomic_load_n(&d->startupGen,__ATOMIC_ACQUIRE)!=expectedGen);
+            const bool moreEpoch=(!genChanged && __atomic_load_n(&d->standbyEntryEpoch,__ATOMIC_ACQUIRE)!=myEpoch);
+            const bool moreAcks=(!genChanged && d->pmReadyToAck!=0u);
+            if(!moreEpoch && !moreAcks) {
+                __atomic_store_n(&d->standbyEntryThread,nullptr,__ATOMIC_RELEASE);
+                __atomic_store_n(&d->standbyEntryInFlight,0u,__ATOMIC_RELEASE);
+                break;
+            }
+        }
+        d->release();
+    }
+    void completePmWakeOffGate(uint64_t expectedGen,uint64_t expectedBlankEpoch) {
+        int wakeSlot=-1;
+        pmWakeThreads.enter(currentThreadToken(),wakeSlot);
+        bool awake=false;
+        if(runPhysicalWakeOffGate(expectedGen,expectedBlankEpoch,&awake)) {
+            struct WakeCommitArgs {
+                uint64_t expectedGen;
+                uint64_t expectedBlankEpoch;
+                bool awake;
+            } wargs={expectedGen,expectedBlankEpoch,awake};
+            auto commitWakeAct=[](OSObject *owner,void *a0,void *,void *,void *) -> IOReturn {
+                auto *d=static_cast<NativeLegacyDisplay *>(owner);
+                auto *a=static_cast<WakeCommitArgs *>(a0);
+                bool stillCurrent=false;
+                {
+                    StandbySpinGuard guard(gBlankIntentLock);
+                    const bool genOk=!a->expectedGen || __atomic_load_n(&d->startupGen,__ATOMIC_ACQUIRE)==a->expectedGen;
+                    const bool epOk=!a->expectedBlankEpoch || __atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE)==a->expectedBlankEpoch;
+                    if(genOk && epOk && d->ownsBlankIntentLocked() && !d->panelPowerOff &&
+                       !d->standbyRequested && !gStandbyEntryPending && !gBlankIntentStandbyOff) {
+                        stillCurrent=true;
+                        if(a->awake && !d->systemSleepingNow()) {
+                            gPhysicalStandbyOff=false;
+                            __atomic_store_n(&d->notifyOnlyWakePending,false,__ATOMIC_RELEASE);
+                        }
+                    }
+                }
+                if(!stillCurrent || d->isStoppingOrStopped())return kIOReturnSuccess;
+                d->displayAwakeConfirmed=(a->awake && !d->systemSleepingNow());
+                if(d->displayAwakeConfirmed) {
+                    d->wakePollArmed=false;
+                    d->wakePollAttempts=0;
+                    d->resumeAfterWake();
+                } else if(d->wakePollAttempts<kMaxWakePollAttempts) {
+                    ++d->wakePollAttempts;
+                    (void)d->armWakePoll();
+                } else {
+                    IOLog("NativeLegacyDisplay: deferred wake failed after %u attempts\n",d->wakePollAttempts);
+                }
+                return kIOReturnSuccess;
+            };
+            if(IOWorkLoop *loop=getWorkLoop())(void)loop->runAction(commitWakeAct,this,&wargs);
+            else commitWakeAct(this,&wargs,nullptr,nullptr,nullptr);
+        }
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            const uint64_t curEpoch=__atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE);
+            StandbySpinGuard lguard(lifecycleLock);
+            if(pmWakePendingAcks &&
+               (pmWakeAckEpoch==expectedBlankEpoch || pmWakeAckEpoch!=curEpoch)) {
+                promotePmAcksLocked(pmWakePendingAcks);
+            }
+        }
+        flushReadyPmAcksOffGate();
+        pmWakeThreads.leave(wakeSlot);
+    }
+    static void pmWakeEntry(thread_call_param_t p0,thread_call_param_t) {
+        auto *d=static_cast<NativeLegacyDisplay *>(p0);
+        const uint64_t expectedGen=__atomic_load_n(&d->pmWakeGen,__ATOMIC_ACQUIRE);
+        for(;;) {
+            const uint64_t myEpoch=__atomic_load_n(&d->pmWakeEpoch,__ATOMIC_ACQUIRE);
+            d->completePmWakeOffGate(expectedGen,myEpoch);
+            StandbySpinGuard guard(d->lifecycleLock);
+            const bool genChanged=(expectedGen && __atomic_load_n(&d->startupGen,__ATOMIC_ACQUIRE)!=expectedGen);
+            const bool closing=d->pmTransitionClosing;
+            const bool moreEpoch=(!genChanged && !closing && __atomic_load_n(&d->pmWakeEpoch,__ATOMIC_ACQUIRE)!=myEpoch);
+            if(!moreEpoch) {
+                __atomic_store_n(&d->pmWakeInFlight,0u,__ATOMIC_RELEASE);
+                break;
+            }
+        }
+        d->release();
+    }
+    // Caller holds gStandbyNotifyLock (outside gBlankIntentLock/lifecycleLock).
+    void notifyWakeLocked() {
+        if(!&sheng_display_standby_notify)return;
+        const bool slept=systemSleepingNow();
+        sheng_display_standby_notify(false);
+        const bool notifiedReady=!slept && !&sheng_display_standby_wait_awake &&
+            (!&sheng_display_standby_mmio_ready || sheng_display_standby_mmio_ready());
+        StandbySpinGuard guard(gBlankIntentLock);
+        if(!ownsBlankIntentLocked() || gStandbyEntryPending || gBlankIntentStandbyOff)return;
+        if(notifiedReady && !systemSleepingNow())gPhysicalStandbyOff=false;
+        __atomic_store_n(&notifyOnlyWakePending,gPhysicalStandbyOff ||
+            (!&sheng_display_standby_wait_awake && (!notifiedReady || systemSleepingNow())),__ATOMIC_RELEASE);
+    }
+    bool notifyStandbyLocked(bool off) {
+        ensurePmCalloutsAllocated();
+        uint64_t expectedEpoch=0ull;
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            if(!ownsBlankIntentLocked())return false;
+            if(off && gStandbyEntryPending)return true;
+            gBlankIntentStandbyOff=off;
+            __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+            if(!off) {
+                gStandbyEntryPending=false;
+                StandbySpinGuard lguard(lifecycleLock);
+                if(pmOffPendingAcks)promotePmAcksLocked(pmOffPendingAcks);
+            }
+            expectedEpoch=__atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+        }
+        IOLock *lock=standbyNotifyLock();
+        if(!lock)return false;
+        IOLockLock(lock);
+        bool allowed=false;
+        bool needOffGateWait=false;
+        thread_call_t enterStandbyCall=nullptr;
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            const uint64_t curEpoch=__atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE);
+            if(ownsBlankIntentLocked() && curEpoch==expectedEpoch) {
+                if(off) {
+                    if(!gBlankIntentStandbyOff) {
+                        gBlankIntentStandbyOff=true;
+                        __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                    }
+                    const uint64_t standbyEpoch=__atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE);
+                    const uint64_t standbyGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
+                    if(!standbyHardwareBarriersActive()) {
+                        gStandbyEntryPending=false;
+                        if(&sheng_display_standby_notify)gPhysicalStandbyOff=true;
+                        allowed=true;
+                    } else {
+                        gStandbyEntryPending=true;
+                        needOffGateWait=true;
+                        StandbySpinGuard lguard(lifecycleLock);
+                        (void)admitStandbyWorkerLifeLocked(standbyGen,standbyEpoch,&enterStandbyCall);
+                    }
+                } else {
+                    gStandbyEntryPending=false;
+                    allowed=true;
+                    StandbySpinGuard lguard(lifecycleLock);
+                    if(pmOffPendingAcks)promotePmAcksLocked(pmOffPendingAcks);
+                }
+            }
+        }
+        if(allowed && &sheng_display_standby_notify) {
+            if(off)sheng_display_standby_notify(true);
+            else notifyWakeLocked();
+        }
+        IOLockUnlock(lock);
+        enterAdmittedWorker(enterStandbyCall);
+        scheduleOrFlushReadyPmAcks(false);
+        return allowed || needOffGateWait;
+    }
+    bool queueHasNonBlankAfter(const OriginalLegacySwapRequest *completed) const {
+        const OriginalLegacySwapRequest *it=pendingSwapRequest();
+        if(it && it==completed)it=queuedAfter(it);
+        const unsigned maxWalk=MultiLayerState::kPlanSlots;
+        unsigned steps=0;
+        for(;it && steps<maxWalk;++steps,it=queuedAfter(it)) {
+            if(!isValidated(it))continue;
+            if(ml) {
+                ValidatedPlan p={};
+                if(mlCopyValidatedPlan(it,&p)) {
+                    if(!p.blank || (p.background & 0x00ffffffu)!=0u)return true;
+                    continue;
+                }
+            }
+            OSObject *surf=nullptr;
+            memcpy(&surf,reinterpret_cast<const unsigned char *>(it)+kRequestSurfaces,sizeof(surf));
+            if(surf)return true;
+        }
+        // Conservatively suppress standby if the swap queue exceeded traversal depth (M3).
+        return it!=nullptr;
+    }
+    void notifyStandbyIfStillBlanked(const OriginalLegacySwapRequest *completedBlank) {
+        if(panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(completedBlank))) {
+            standbyRequested=true;
+            displayAwakeConfirmed=false;
+            notifyStandbyLocked(true);
+        }
+    }
+    bool publishValidationBlankIntent(bool blank,bool hasBlankIntent=true,
+                                      const OriginalLegacySwapRequest *storeReq=nullptr,
+                                      const ValidatedPlan *storePlan=nullptr) {
+        const uint64_t expectedGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
+        const uint64_t seq=__atomic_add_fetch(&blankIntentSeq,1ull,__ATOMIC_ACQ_REL);
+        struct IntentArgs {
+            bool blank;
+            bool hasBlankIntent;
+            uint64_t expectedGen;
+            uint64_t seq;
+            const OriginalLegacySwapRequest *storeReq;
+            const ValidatedPlan *storePlan;
+            bool committed;
+        } args={blank,hasBlankIntent,expectedGen,seq,storeReq,storePlan,false};
+        auto act=[](OSObject *owner,void *a0,void *,void *,void *) -> IOReturn {
+            auto *d=static_cast<NativeLegacyDisplay *>(owner);
+            auto *a=static_cast<IntentArgs *>(a0);
+            (void)d->ensurePmCalloutsAllocated();
+            IOLock *lock=standbyNotifyLock();
+            if(lock)IOLockLock(lock);
+            bool needWake=false;
+            bool applied=false;
+            {
+                StandbySpinGuard guard(gBlankIntentLock);
+                const uint64_t curGen=__atomic_load_n(&d->startupGen,__ATOMIC_ACQUIRE);
+                if(d->ownsBlankIntentLocked() && !d->isStoppingOrStopped() && d->logicalPmReady() &&
+                   (!a->expectedGen || curGen==a->expectedGen)) {
+                    applied=true;
+                    if(a->hasBlankIntent && __atomic_load_n(&d->blankIntentSeq,__ATOMIC_ACQUIRE)==a->seq) {
+                        if(a->blank) {
+                            __atomic_store_n(&gPanelBlanked,true,__ATOMIC_RELEASE);
+                            __atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);
+                            __atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                        } else {
+                            const bool wasBlanked=__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE);
+                            __atomic_store_n(&gPanelBlanked,false,__ATOMIC_RELEASE);
+                            if(!d->panelPowerOff)__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
+                            if((wasBlanked || d->standbyRequested) && !d->panelPowerOff) {
+                                needWake=true;
+                                gBlankIntentStandbyOff=false;
+                                gStandbyEntryPending=false;
+                                __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                                __atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                                StandbySpinGuard lguard(d->lifecycleLock);
+                                if(d->pmOffPendingAcks)d->promotePmAcksLocked(d->pmOffPendingAcks);
+                            }
+                        }
+                    }
+                }
+            }
+            if(applied && needWake) {
+                d->standbyRequested=false;
+                if(lock)d->notifyWakeLocked();
+            }
+            if(lock)IOLockUnlock(lock);
+            if(applied && a->storeReq) {
+                // Commit validation on the same work-loop turn as intent publication so
+                // stop()/revoke() cannot observe or acquire stale plans after teardown (M3/M5).
+                if(a->storePlan)d->mlStoreValidatedPlan(a->storeReq,*a->storePlan);
+                else d->addValidated(a->storeReq);
+            }
+            a->committed=applied;
+            d->scheduleOrFlushReadyPmAcks(false);
+            return kIOReturnSuccess;
+        };
+        if(IOWorkLoop *loop=getWorkLoop())loop->runAction(act,this,&args);
+        else act(this,&args,nullptr,nullptr,nullptr);
+        return args.committed;
+    }
+    bool displayMmioReady() {
+        if(!isBlankIntentAuthorized())return false;
+        if(systemSleepingNow()) {
+            displayAwakeConfirmed=false;
+            return false;
+        }
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            if(gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff) {
+                displayAwakeConfirmed=false;
+                return false;
+            }
+        }
+        if(&sheng_display_standby_mmio_ready) {
+            displayAwakeConfirmed=sheng_display_standby_mmio_ready();
+            return displayAwakeConfirmed;
+        }
+        return !panelPowerOff && !standbyRequested && displayAwakeConfirmed;
+    }
+    enum class WakeStatus : uint8_t { Ready, Deferred, Failed };
+    WakeStatus waitDisplayAwake() {
+        if(!&sheng_display_standby_wait_awake) {
+            if(panelPowerOff || systemSleepingNow())return WakeStatus::Failed;
+            if(&sheng_display_standby_mmio_ready && !&sheng_display_standby_notify) {
+                const bool ready=displayMmioReady();
+                if(ready)standbyRequested=false;
+                return ready?WakeStatus::Ready:WakeStatus::Failed;
+            }
+            if(&sheng_display_standby_notify) {
+                ensurePmCalloutsAllocated();
+                IOLock *lock=standbyNotifyLock();
+                if(!lock)return WakeStatus::Failed;
+                IOLockLock(lock);
+                bool authorized=false,needWake=false,stillSleeping=false;
+                {
+                    StandbySpinGuard guard(gBlankIntentLock);
+                    if(ownsBlankIntentLocked()) {
+                        authorized=true;
+                        stillSleeping=systemSleepingNow();
+                        if(!stillSleeping) {
+                            needWake=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff ||
+                                __atomic_load_n(&notifyOnlyWakePending,__ATOMIC_ACQUIRE);
+                            if(needWake) {
+                                gStandbyEntryPending=false;
+                                gBlankIntentStandbyOff=false;
+                                __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                                __atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                                StandbySpinGuard lguard(lifecycleLock);
+                                if(pmOffPendingAcks)promotePmAcksLocked(pmOffPendingAcks);
+                            }
+                        }
+                    }
+                }
+                bool wokeOk=false;
+                if(authorized && !stillSleeping) {
+                    if(needWake)notifyWakeLocked();
+                    wokeOk=displayMmioReady() || (!&sheng_display_standby_mmio_ready &&
+                        isBlankIntentAuthorized() && !systemSleepingNow() &&
+                        !__atomic_load_n(&notifyOnlyWakePending,__ATOMIC_ACQUIRE));
+                }
+                IOLockUnlock(lock);
+                scheduleOrFlushReadyPmAcks(false);
+                if(!wokeOk){displayAwakeConfirmed=false;return WakeStatus::Failed;}
+                displayAwakeConfirmed=true;
+                standbyRequested=false;
+                return WakeStatus::Ready;
+            }
+            if(!isBlankIntentAuthorized())return WakeStatus::Failed;
+            displayAwakeConfirmed=true;
+            standbyRequested=false;
+            return WakeStatus::Ready;
+        }
+        // Fast path: already confirmed awake, authorized, not sleeping, no standby flags,
+        // and non-blocking MMIO readiness (when linked) confirms hardware is awake.
+        if(!panelPowerOff && !standbyRequested && displayAwakeConfirmed && !systemSleepingNow() &&
+           (!&sheng_display_standby_mmio_ready || sheng_display_standby_mmio_ready())) {
+            bool readyNow=false;
+            {
+                StandbySpinGuard guard(gBlankIntentLock);
+                readyNow=ownsBlankIntentLocked() && !gStandbyEntryPending && !gBlankIntentStandbyOff && !gPhysicalStandbyOff;
+            }
+            if(readyNow)return WakeStatus::Ready;
+        }
+        if(panelPowerOff || systemSleepingNow()) {
+            displayAwakeConfirmed=false;
+            return WakeStatus::Failed;
+        }
+        ensurePmCalloutsAllocated();
+        uint64_t wakeGen=0ull,wakeBlankEpoch=0ull;
+        bool authorized=false;
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            if(ownsBlankIntentLocked() && !gStandbyEntryPending && !gBlankIntentStandbyOff && !systemSleepingNow()) {
+                authorized=true;
+                wakeGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
+                wakeBlankEpoch=__atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE);
+            }
+        }
+        if(!authorized) {
+            displayAwakeConfirmed=false;
+            return WakeStatus::Failed;
+        }
+        if(!canDispatchPmCallbacks()) {
+            // Never invoke blocking sheng_display_standby_wait_awake() while holding workLoopGate.
+            displayAwakeConfirmed=false;
+            thread_call_t enterWakeCall=nullptr;
+            bool admitted=false;
+            {
+                StandbySpinGuard lguard(lifecycleLock);
+                admitted=admitPmWakeWorkerLifeLocked(wakeGen,wakeBlankEpoch,&enterWakeCall);
+            }
+            enterAdmittedWorker(enterWakeCall);
+            if(admitted && armWakePoll()) {
+                return WakeStatus::Deferred;
+            }
+            return WakeStatus::Failed;
+        }
+        bool awake=false;
+        if(!runPhysicalWakeOffGate(wakeGen,wakeBlankEpoch,&awake)) {
+            displayAwakeConfirmed=false;
+            return WakeStatus::Failed;
+        }
+        bool committed=false;
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            const bool genOk=!wakeGen || __atomic_load_n(&startupGen,__ATOMIC_ACQUIRE)==wakeGen;
+            const bool epOk=!wakeBlankEpoch || __atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE)==wakeBlankEpoch;
+            if(genOk && epOk && ownsBlankIntentLocked() && !panelPowerOff &&
+               !gStandbyEntryPending && !gBlankIntentStandbyOff && !systemSleepingNow()) {
+                if(awake) {
+                    gPhysicalStandbyOff=false;
+                    __atomic_store_n(&notifyOnlyWakePending,false,__ATOMIC_RELEASE);
+                    committed=true;
+                }
+            }
+        }
+        displayAwakeConfirmed=committed;
+        if(displayAwakeConfirmed)standbyRequested=false;
+        return displayAwakeConfirmed?WakeStatus::Ready:WakeStatus::Failed;
+    }
+    bool tryClaimPrimarySingleton() {
+        IOLock *nlock=standbyNotifyLock();
+        if(!nlock)return false;
+        // Preallocate all required PM/stop callouts before activating (m4).
+        if(!ensurePmCalloutsAllocated())return false;
+        if(!displayId)displayId=__atomic_add_fetch(&gNextDisplayId,1ull,__ATOMIC_ACQ_REL);
+        IOLockLock(nlock);
+        bool claimed=false;
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            StandbySpinGuard lguard(lifecycleLock);
+            const uint32_t life=__atomic_load_n(&lifecycleState,__ATOMIC_ACQUIRE);
+            if(__atomic_load_n(&gBlankIntentOwner,__ATOMIC_ACQUIRE)==0ull &&
+               !primarySingletonClaimed && !__atomic_load_n(&asyncStopPending,__ATOMIC_ACQUIRE) &&
+               (life==kLifeIdle || life==kLifeStopped)) {
+                claimed=true;
+                primarySingletonClaimed=true;
+                blankIntentRevoked=false;
+                panelPowerOff=false;
+                standbyRequested=false;
+                wakePollArmed=false;
+                wakePollAttempts=0;
+                latchSuspended=false;
+                latchLateLogged=false;
+                stopDetachPending=false;
+                __atomic_store_n(&notifyOnlyWakePending,false,__ATOMIC_RELEASE);
+                __atomic_store_n(&pmTransitionClosing,false,__ATOMIC_RELEASE);
+                __atomic_store_n(&pmStopping,false,__ATOMIC_RELEASE);
+                pmReadyToAck=0u;
+                pmOffPendingAcks=0u;pmOffAckEpoch=0ull;
+                pmWakePendingAcks=0u;pmWakeAckEpoch=0ull;
+                __atomic_add_fetch(&startupGen,1ull,__ATOMIC_ACQ_REL);
+                __atomic_store_n(&gBlankIntentOwner,displayId,__ATOMIC_RELEASE);
+                __atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                __atomic_add_fetch(&blankIntentSeq,1ull,__ATOMIC_ACQ_REL);
+                __atomic_store_n(&gPanelBlanked,false,__ATOMIC_RELEASE);
+                __atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
+                gBlankIntentStandbyOff=false;
+                gStandbyEntryPending=false;
+                // Preserve gPhysicalStandbyOff across singleton turnover until an explicit wake succeeds (M2).
+                displayAwakeConfirmed=!gPhysicalStandbyOff && !systemSleepingNow() &&
+                    (!&sheng_display_standby_mmio_ready || sheng_display_standby_mmio_ready());
+                __atomic_store_n(&lifecycleState,kLifeStarting,__ATOMIC_RELEASE);
+            }
+        }
+        IOLockUnlock(nlock);
+        return claimed;
+    }
+    void releasePrimarySingleton() {
+        IOLock *nlock=standbyNotifyLock();
+        if(nlock)IOLockLock(nlock);
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            blankIntentRevoked=true;
+            __atomic_add_fetch(&blankIntentSeq,1ull,__ATOMIC_ACQ_REL);
+            if(primarySingletonClaimed && __atomic_load_n(&gBlankIntentOwner,__ATOMIC_ACQUIRE)==displayId) {
+                primarySingletonClaimed=false;
+                __atomic_store_n(&gBlankIntentOwner,0ull,__ATOMIC_RELEASE);
+                __atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                __atomic_store_n(&gPanelBlanked,false,__ATOMIC_RELEASE);
+                __atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
+                gBlankIntentStandbyOff=false;
+                gStandbyEntryPending=false;
+            } else {
+                primarySingletonClaimed=false;
+            }
+        }
+        if(nlock)IOLockUnlock(nlock);
+    }
 public:
+    // Called synchronously from NativeGOPPresenter::offer() on this work loop.
+    bool admitGpuOffer() {
+        return isBlankIntentAuthorized() && !panelPowerOff && !systemSleepingNow() && !hasActiveGpuPresenter();
+    }
+    void bindGpuPresenter(IOService *presenter) {
+        __atomic_store_n(&gpuDelivered,false,__ATOMIC_RELEASE);
+        __atomic_add_fetch(&gActiveGpuPresenters,1u,__ATOMIC_SEQ_CST);
+        retain();
+        presenter->retain();
+        gpuPresenter=presenter;
+    }
+    // Called under presenter gate immediately before exposing the mapping; never enters display gate.
+    void markGpuDelivered() { __atomic_store_n(&gpuDelivered,true,__ATOMIC_RELEASE); }
+    void cancelGpuSwap() {
+        if(!gpuRequest && !gpuPresenter)return;
+        gpuRequest=nullptr;
+        gpuRetired=false;
+        if(gpuPresenter && (!&native_gop_gpu_withdraw || !native_gop_gpu_withdraw(gpuPresenter,this)))return;
+        if(gpuPresenter) {
+            const bool wasDelivered=__atomic_load_n(&gpuDelivered,__ATOMIC_ACQUIRE);
+            if(!wasDelivered)shadowValid=gpuPrevShadowValid;
+            gpuPrevShadowValid=false;
+            OSSafeReleaseNULL(gpuPresenter);
+            __atomic_store_n(&gpuDelivered,false,__ATOMIC_RELEASE);
+            __atomic_sub_fetch(&gActiveGpuPresenters,1u,__ATOMIC_SEQ_CST);
+            release();
+        }
+    }
     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
     void gpuComplete(int status) {
-        struct Args {NativeLegacyDisplay *display;int status;} args={this,status};
+        struct Args {NativeLegacyDisplay *display;int status;bool hadPresenter;} args={this,status,false};
         IOWorkLoop *loop=getWorkLoop();
         auto action=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
-            Args *a=static_cast<Args *>(a0);a->display->finishGpuSwap(a->status);return kIOReturnSuccess;
+            Args *a=static_cast<Args *>(a0);
+            a->hadPresenter=a->display->finishGpuSwap(a->status);
+            return kIOReturnSuccess;
         };
-        if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
+        if(loop)loop->runAction(action,this,&args);
+        else args.hadPresenter=finishGpuSwap(status);
+        if(args.hadPresenter)release();
     }
     void free() override {
+        // Close PM admission and drain all workers/calls BEFORE freeing shared state (M5).
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            __atomic_store_n(&pmTransitionClosing,true,__ATOMIC_RELEASE);
+            __atomic_store_n(&pmStopping,true,__ATOMIC_RELEASE);
+        }
+        while(__atomic_load_n(&pmOffWaiters,__ATOMIC_SEQ_CST)!=0u ||
+              __atomic_load_n(&standbyEntryInFlight,__ATOMIC_SEQ_CST)!=0u ||
+              __atomic_load_n(&pmWakeWaiters,__ATOMIC_SEQ_CST)!=0u ||
+              __atomic_load_n(&pmWakeInFlight,__ATOMIC_SEQ_CST)!=0u ||
+              __atomic_load_n(&pmActiveCalls,__ATOMIC_SEQ_CST)!=0u)standbySpinWait();
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            promotePmAcksLocked(pmOffPendingAcks);
+            promotePmAcksLocked(pmWakePendingAcks);
+        }
+        flushReadyPmAcksOffGate();
+        bool needPmStop=false;
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            needPmStop=logicalPmReady();
+        }
+        if(needPmStop){PMstop();{StandbySpinGuard lguard(lifecycleLock);__atomic_store_n(&logicalPM,false,__ATOMIC_RELEASE);}}
         stopVsync();
+        if(wakeTimer){wakeTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(wakeTimer);OSSafeReleaseNULL(wakeTimer);}
         if(directPages){IOFreeData(directPages,size_t(directPagesCap?directPagesCap:8192u)*sizeof(uint64_t));directPages=nullptr;directPagesCap=0;}
         if(ml) {
-            if(ml->planLock){IOSimpleLockFree(ml->planLock);ml->planLock=nullptr;}
-            IOFree(ml,sizeof(MultiLayerState));
+            bool hasPinned=false;
+            if(stopDetachPending) {
+                for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k)if(ml->slots[k].surface){hasPinned=true;break;}
+            }
+            if(!hasPinned) {
+                if(ml->planLock){IOSimpleLockFree(ml->planLock);ml->planLock=nullptr;}
+                IOFree(ml,sizeof(MultiLayerState));
+            } else {
+                IOLog("NativeLegacyDisplay: retaining multi-layer slots after unconfirmed asleep teardown\n");
+            }
             ml=nullptr;
         }
-        if(logicalPM){PMstop();logicalPM=false;}
-        primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();
+        primary=false;OSSafeReleaseNULL(bootMapping);
+        if(asyncStopCall){thread_call_free(asyncStopCall);asyncStopCall=nullptr;}
+        if(standbyEntryCall){thread_call_free(standbyEntryCall);standbyEntryCall=nullptr;}
+        if(pmWakeCall){thread_call_free(pmWakeCall);pmWakeCall=nullptr;}
+        if(primarySingletonClaimed)releasePrimarySingleton();
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            __atomic_store_n(&lifecycleState,kLifeStopped,__ATOMIC_RELEASE);
+        }
+        IOMobileFramebufferLegacy::free();
+    }
+    static void asyncStopFinalizeEntry(thread_call_param_t p0,thread_call_param_t) {
+        auto *d=static_cast<NativeLegacyDisplay *>(p0);
+        IOService *prov=d->deferredStopProvider;
+        d->deferredStopProvider=nullptr;
+        d->finalizeStopOffGate(prov,true);
+        if(prov)prov->release();
+        d->release();
     }
     void stop(IOService *provider) override {
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            const uint32_t life=__atomic_load_n(&lifecycleState,__ATOMIC_ACQUIRE);
+            if(life==kLifeStopping || life==kLifeStopped)return;
+            // Close worker/sync-waiter admission first via pmTransitionClosing while keeping
+            // PmCallGuard open through revoke/provider teardown (B1).
+            __atomic_store_n(&lifecycleState,kLifeStopping,__ATOMIC_RELEASE);
+            __atomic_store_n(&pmTransitionClosing,true,__ATOMIC_RELEASE);
+        }
+        IOWorkLoop *loop=getWorkLoop();
+        void *selfTok=currentThreadToken();
+        const bool deferFinalize=(loop && loop->inGate()) ||
+            __atomic_load_n(&standbyEntryThread,__ATOMIC_ACQUIRE)==selfTok ||
+            pmActiveThreads.contains(selfTok) ||
+            pmOffThreads.contains(selfTok) ||
+            pmWakeThreads.contains(selfTok);
+        if(deferFinalize) {
+            (void)ensurePmCalloutsAllocated();
+            thread_call_t call=__atomic_load_n(&asyncStopCall,__ATOMIC_ACQUIRE);
+            if(!call) {
+                IOLog("NativeLegacyDisplay: deferred stop finalizer unavailable; aborting synchronous self-drain\n");
+                return;
+            }
+            retain();
+            if(provider)provider->retain();
+            deferredStopProvider=provider;
+            __atomic_store_n(&asyncStopPending,true,__ATOMIC_RELEASE);
+            if(thread_call_enter(call)) {
+                if(provider)provider->release();
+                release();
+            }
+            return;
+        }
+        finalizeStopOffGate(provider,false);
+    }
+    void finalizeStopOffGate(IOService *provider,bool fromAsync) {
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            __atomic_store_n(&pmTransitionClosing,true,__ATOMIC_RELEASE);
+        }
+        while(__atomic_load_n(&pmOffWaiters,__ATOMIC_SEQ_CST)!=0u ||
+              __atomic_load_n(&standbyEntryInFlight,__ATOMIC_SEQ_CST)!=0u ||
+              __atomic_load_n(&pmWakeWaiters,__ATOMIC_SEQ_CST)!=0u ||
+              __atomic_load_n(&pmWakeInFlight,__ATOMIC_SEQ_CST)!=0u)standbySpinWait();
         stopVsync();
-        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
-        gpuRequest=nullptr;gpuRetired=false;
+        // If the display is not sleeping/powered-off and may still need MMIO to detach scanout,
+        // attempt an off-gate physical wake before entering revoke (B2).
+        if(isBlankIntentAuthorized() && !panelPowerOff && !standbyRequested &&
+           !systemSleepingNow() && !displayMmioReady() && &sheng_display_standby_wait_awake &&
+           (backendActive || !directBoot || latchRequest)) {
+            uint64_t wakeGen=0ull,wakeEpoch=0ull;
+            {
+                StandbySpinGuard guard(gBlankIntentLock);
+                wakeGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
+                wakeEpoch=__atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE);
+            }
+            bool awake=false;
+            if(runPhysicalWakeOffGate(wakeGen,wakeEpoch,&awake) && awake) {
+                StandbySpinGuard guard(gBlankIntentLock);
+                if(ownsBlankIntentLocked() && !panelPowerOff && !gStandbyEntryPending &&
+                   !gBlankIntentStandbyOff && !systemSleepingNow()) {
+                    gPhysicalStandbyOff=false;
+                    __atomic_store_n(&notifyOnlyWakePending,false,__ATOMIC_RELEASE);
+                    displayAwakeConfirmed=true;
+                }
+            }
+        }
         // The timer and cancellation must take ownership of a request on the same work loop.
         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             auto *d=static_cast<NativeLegacyDisplay *>(owner);
             d->disarmFenceWatch();
-            d->directToBoot();
+            const bool hwReady=d->isBlankIntentAuthorized() && !d->panelPowerOff &&
+                               !d->standbyRequested && !d->systemSleepingNow() && d->displayMmioReady();
+            const bool hadActiveLatch=(d->latchRequest!=nullptr);
+            if(hwReady)d->directToBoot();
+            d->cancelGpuSwap();
+            d->transferred=false;
+            for(unsigned i=0;i<8;++i){d->validated[i]=nullptr;d->validatedAt[i]=0;d->validatedAtMach[i]=0;d->traceRequestIds[i]=0;}
+            for(auto &cd:d->confirmedDeferred)cd={};
+            d->wakePollArmed=false;
+            d->wakePollAttempts=0;
+            d->latchSuspended=false;
+            d->latchLateLogged=false;
+            if(d->wakeTimer)d->wakeTimer->cancelTimeout();
             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
             d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
             d->vsyncPllAnchor=0;d->latchCoarseWake=false;
             d->clearStaged();
             for(auto &tk:d->takenSwaps)tk={};
-            if(d->ml) {
-                d->resetMultiLayerOnCancel();
-                d->mlClearAllSlotAnchors();
-                for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
-                    if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);
-                    DirectSlot &s=d->ml->slots[k];
-                    if(s.surface) {
-                        if(s.compMemory){s.compMemory->complete();OSSafeReleaseNULL(s.compMemory);}
-                        else if(s.memory){s.memory->complete();}
-                        OSSafeReleaseNULL(s.memory);
-                        OSSafeReleaseNULL(s.surface);
-                        s={};
+            {
+                IOLock *nlock=standbyNotifyLock();
+                if(nlock)IOLockLock(nlock);
+                {
+                    StandbySpinGuard guard(gBlankIntentLock);
+                    d->blankIntentRevoked=true;
+                    __atomic_add_fetch(&d->blankIntentSeq,1ull,__ATOMIC_ACQ_REL);
+                    if(d->primarySingletonClaimed && __atomic_load_n(&gBlankIntentOwner,__ATOMIC_ACQUIRE)==d->displayId) {
+                        __atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                        __atomic_store_n(&gPanelBlanked,false,__ATOMIC_RELEASE);
+                        __atomic_store_n(&d->notifyOnlyWakePending,false,__ATOMIC_RELEASE);
+                        if(!gStandbyEntryPending) {
+                            __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                            gBlankIntentStandbyOff=false;
+                        }
                     }
                 }
-                const IOInterruptState st=d->mlLock();
-                for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
-                    d->ml->shownSlots[l]=-1;
-                    d->ml->curLayerState[l]={};
-                    d->ml->nextLayerState[l]={};
-                    d->ml->valLayerState[l]={};
-                }
-                d->ml->curBackground=d->ml->nextBackground=d->ml->valBackground=0u;
-                d->mlUnlock(st);
-            } else {
-                for(unsigned k=0;k<kDirectSlots;++k) {
-                    if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);
-                }
+                if(nlock)IOLockUnlock(nlock);
             }
-            d->scanReturn.reset();
-            d->snapshotPin.cancelPendingWork();
-            d->directOn=false;
-            if(d->backendActive) {
+            // Never invoke backend MMIO ops->stop() while asleep/unready, and keep occupied
+            // descriptors pinned until hardware detachment is confirmed (B2).
+            if(d->backendActive && hwReady) {
                 if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
                     if(ops->stop)ops->stop(ops->context);
                 }
                 d->backendActive=false;
                 d->hasBackendLayout=false;
             }
+            const bool detached=(!d->backendActive && d->directBoot && !hadActiveLatch);
+            if(d->ml) {
+                d->resetMultiLayerOnCancel();
+                if(detached) {
+                    d->mlClearAllSlotAnchors();
+                    for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
+                        if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);
+                        DirectSlot &s=d->ml->slots[k];
+                        if(s.surface) {
+                            if(s.compMemory){s.compMemory->complete();OSSafeReleaseNULL(s.compMemory);}
+                            else if(s.memory){s.memory->complete();}
+                            OSSafeReleaseNULL(s.memory);
+                            OSSafeReleaseNULL(s.surface);
+                            s={};
+                        }
+                    }
+                } else {
+                    d->stopDetachPending=true;
+                    IOLog("NativeLegacyDisplay: deferring slot release and backend stop while display is unready\n");
+                }
+                const IOInterruptState st=d->mlLock();
+                for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                    if(detached)d->ml->shownSlots[l]=-1;
+                    d->ml->curLayerState[l]={};
+                    d->ml->nextLayerState[l]={};
+                    d->ml->valLayerState[l]={};
+                }
+                d->ml->curBackground=d->ml->nextBackground=d->ml->valBackground=0u;
+                d->mlUnlock(st);
+            } else if(detached) {
+                for(unsigned k=0;k<kDirectSlots;++k) {
+                    if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);
+                }
+            } else {
+                d->stopDetachPending=true;
+            }
+            if(detached)d->unconfirmedSlotMask=0u;
+            d->scanReturn.reset();
+            d->snapshotPin.cancelPendingWork();
+            d->directOn=false;
             __atomic_store_n(&gDirectDisplay,nullptr,__ATOMIC_RELEASE);
             d->fenceFor=nullptr;d->fenceTarget=0;d->fenceTarget1=0;d->fenceSince=0;d->fenceCaptured=false;d->fenceSlow=false;d->traceGpuComplete=false;
             d->timedKickDeferred=false;
@@ -2598,16 +3867,74 @@ public:
                 __atomic_store_n(&gDirectDisplay,nullptr,__ATOMIC_RELEASE);
             IOLockUnlock(lock);
         }
-        if(auto *loop=getWorkLoop())loop->runAction(revoke,this);
+        IOWorkLoop *loop=getWorkLoop();
+        if(loop)loop->runAction(revoke,this);
         else revoke(this,nullptr,nullptr,nullptr,nullptr);
         if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
-        if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
-        if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
-        if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+        if(fenceWakeSource){fenceWakeSource->disable();if(loop)loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
+        if(fenceTimer){fenceTimer->cancelTimeout();if(loop)loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
+        if(latchTimer){latchTimer->cancelTimeout();if(loop)loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+        if(wakeTimer){wakeTimer->cancelTimeout();if(loop)loop->removeEventSource(wakeTimer);OSSafeReleaseNULL(wakeTimer);}
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
-        directOn=false;gPanelBlanked=false;
-        if(logicalPM){PMstop();logicalPM=false;}
-        primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
+        directOn=false;
+        // Close new PM-call admission immediately before draining pmActiveCalls and committing final standby (B1).
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            __atomic_store_n(&pmStopping,true,__ATOMIC_RELEASE);
+        }
+        while(__atomic_load_n(&pmActiveCalls,__ATOMIC_SEQ_CST)!=0u)standbySpinWait();
+        bool commitOff=false;
+        {
+            StandbySpinGuard guard(gBlankIntentLock);
+            commitOff=primarySingletonClaimed && gStandbyEntryPending &&
+                __atomic_load_n(&gBlankIntentOwner,__ATOMIC_ACQUIRE)==displayId;
+        }
+        if(commitOff) {
+            while(standbyHardwareBarriersActive())standbySpinWait();
+            auto commitTeardownStandby=[](OSObject *owner,void *,void *,void *,void *) -> IOReturn {
+                auto *d=static_cast<NativeLegacyDisplay *>(owner);
+                IOLock *nlock=standbyNotifyLock();
+                if(nlock)IOLockLock(nlock);
+                bool doNotify=false;
+                {
+                    StandbySpinGuard guard(gBlankIntentLock);
+                    if(d->primarySingletonClaimed &&
+                       __atomic_load_n(&gBlankIntentOwner,__ATOMIC_ACQUIRE)==d->displayId &&
+                       gStandbyEntryPending && !standbyHardwareBarriersActive()) {
+                        gStandbyEntryPending=false;
+                        gBlankIntentStandbyOff=false;
+                        __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                        if(&sheng_display_standby_notify)gPhysicalStandbyOff=true;
+                        doNotify=true;
+                    }
+                }
+                if(doNotify && &sheng_display_standby_notify)sheng_display_standby_notify(true);
+                if(nlock)IOLockUnlock(nlock);
+                return kIOReturnSuccess;
+            };
+            if(loop)loop->runAction(commitTeardownStandby,this);
+            else commitTeardownStandby(this,nullptr,nullptr,nullptr,nullptr);
+        }
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            promotePmAcksLocked(pmOffPendingAcks);
+            promotePmAcksLocked(pmWakePendingAcks);
+        }
+        flushReadyPmAcksOffGate();
+        bool needPmStop=false;
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            needPmStop=logicalPmReady();
+        }
+        if(needPmStop){PMstop();{StandbySpinGuard lguard(lifecycleLock);__atomic_store_n(&logicalPM,false,__ATOMIC_RELEASE);}}
+        { StandbySpinGuard guard(gBlankIntentLock); primary=false; }
+        IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
+        if(primarySingletonClaimed)releasePrimarySingleton();
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            if(fromAsync)__atomic_store_n(&asyncStopPending,false,__ATOMIC_RELEASE);
+            __atomic_store_n(&lifecycleState,kLifeStopped,__ATOMIC_RELEASE);
+        }
     }
     // The panel is already lit by the firmware's GOP framebuffer, which is the one thing the original code's power-state word (the "powered" word
     // of the state pair) is meant to say; the platform subclass that normally writes it is not part of this
@@ -2637,7 +3964,23 @@ public:
         gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
         unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
         gopTimedPresent=(tpMode!=0);
-        startVsync();startDirect();return true;
+        startVsync();startDirect();
+        if(!latchTimer && !wakeTimer) {
+            if(IOWorkLoop *loop=getWorkLoop()) {
+                if(IOTimerEventSource *wt=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::wakeFired)) {
+                    if(loop->addEventSource(wt)==kIOReturnSuccess)wakeTimer=wt;
+                    else wt->release();
+                }
+            }
+        }
+        {
+            StandbySpinGuard lguard(lifecycleLock);
+            if(__atomic_load_n(&lifecycleState,__ATOMIC_ACQUIRE)==kLifeStarting)
+                __atomic_store_n(&lifecycleState,kLifeActive,__ATOMIC_RELEASE);
+            else
+                return false;
+        }
+        return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
@@ -2717,18 +4060,50 @@ public:
     }
     bool startDisplay(IOService *provider) {
         if(!IOMobileFramebufferLegacy::start(provider))return false;
+        if(primary && !tryClaimPrimarySingleton()) {
+            IOMobileFramebufferLegacy::stop(provider);
+            return false;
+        }
+        auto failStart=[&]() {
+            // Single cleanup owner shared with stop(): only the caller that transitions
+            // kLifeStarting -> kLifeStopping runs PM teardown and singleton release (M5).
+            {
+                StandbySpinGuard lguard(lifecycleLock);
+                const uint32_t life=__atomic_load_n(&lifecycleState,__ATOMIC_ACQUIRE);
+                if(life==kLifeStopping || life==kLifeStopped)return false;
+                __atomic_store_n(&lifecycleState,kLifeStopping,__ATOMIC_RELEASE);
+                __atomic_store_n(&pmTransitionClosing,true,__ATOMIC_RELEASE);
+                __atomic_store_n(&pmStopping,true,__ATOMIC_RELEASE);
+            }
+            while(__atomic_load_n(&pmOffWaiters,__ATOMIC_SEQ_CST)!=0u ||
+                  __atomic_load_n(&standbyEntryInFlight,__ATOMIC_SEQ_CST)!=0u ||
+                  __atomic_load_n(&pmWakeWaiters,__ATOMIC_SEQ_CST)!=0u ||
+                  __atomic_load_n(&pmWakeInFlight,__ATOMIC_SEQ_CST)!=0u ||
+                  __atomic_load_n(&pmActiveCalls,__ATOMIC_SEQ_CST)!=0u)standbySpinWait();
+            {
+                StandbySpinGuard lguard(lifecycleLock);
+                promotePmAcksLocked(pmOffPendingAcks);
+                promotePmAcksLocked(pmWakePendingAcks);
+            }
+            flushReadyPmAcksOffGate();
+            if(logicalPmReady()){PMstop();StandbySpinGuard lguard(lifecycleLock);__atomic_store_n(&logicalPM,false,__ATOMIC_RELEASE);}
+            IOMobileFramebufferLegacy::stop(provider);
+            if(primarySingletonClaimed)releasePrimarySingleton();
+            StandbySpinGuard lguard(lifecycleLock);
+            __atomic_store_n(&lifecycleState,kLifeStopped,__ATOMIC_RELEASE);
+            return false;
+        };
         if(!native_legacy_ring) {
             const uint32_t cap=65536;
             volatile uint64_t (*memory)[2]=(volatile uint64_t (*)[2])IOMallocZero(sizeof(uint64_t)*2*cap);
             if(memory) {native_legacy_ring=memory;native_legacy_ring_cap=cap;}
         }
         if(primary && bootMapping)announcePoweredByFirmware();
-        gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-pm",&enabled,sizeof(enabled));
         if(!enabled)return true;
         unsigned phase=4;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
         if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {
-            native_legacy_pm_observed(1,kIOReturnNotReady,0);IOMobileFramebufferLegacy::stop(provider);return false;
+            native_legacy_pm_observed(1,kIOReturnNotReady,0);return failStart();
         }
         // Actual IOKit PM lifecycle for logical scanout scheduling only. GOP
         // provides no panel power switch: neither state advertises physical
@@ -2736,22 +4111,280 @@ public:
         static IOPMPowerState states[2]={};
         states[0].version=states[1].version=1;
         states[1].capabilityFlags=kIOPMDeviceUsable;
-        PMinit();logicalPM=initialized;
-        if(!logicalPM){native_legacy_pm_observed(1,kIOReturnNotReady,0);IOMobileFramebufferLegacy::stop(provider);return false;}
+        PMinit();__atomic_store_n(&logicalPM,initialized,__ATOMIC_RELEASE);
+        if(!logicalPmReady()){native_legacy_pm_observed(1,kIOReturnNotReady,0);return failStart();}
         provider->joinPMtree(this);
         IOReturn status=registerPowerDriver(this,states,2);native_legacy_pm_observed(1,status,0);
         if(status==kIOReturnSuccess){status=changePowerStateToPriv(1);native_legacy_pm_observed(2,status,1);}
-        if(status!=kIOReturnSuccess){PMstop();logicalPM=false;IOMobileFramebufferLegacy::stop(provider);return false;}
+        if(status!=kIOReturnSuccess)return failStart();
         return true;
     }
+    void applyPowerStateLocked(unsigned long ordinal,bool allowSyncOffGate=false,
+                               bool *outDeferStandbyOff=nullptr,bool *outAsyncPmAck=nullptr,
+                               bool *outCountedWaiter=nullptr,bool *outDeferSyncWake=nullptr,
+                               uint64_t *outOpGen=nullptr,uint64_t *outOpEpoch=nullptr,
+                               bool callerFlushesReadyAcks=false) {
+        if(outDeferStandbyOff)*outDeferStandbyOff=false;
+        if(outAsyncPmAck)*outAsyncPmAck=false;
+        if(outCountedWaiter)*outCountedWaiter=false;
+        if(outDeferSyncWake)*outDeferSyncWake=false;
+        if(outOpGen)*outOpGen=0ull;
+        if(outOpEpoch)*outOpEpoch=0ull;
+        // Once revoke runs during stop(), only finalizeStopOffGate() may commit standby.
+        if(outAsyncPmAck) {
+            StandbySpinGuard guard(gBlankIntentLock);
+            if(blankIntentRevoked && primarySingletonClaimed &&
+               __atomic_load_n(&gBlankIntentOwner,__ATOMIC_ACQUIRE)==displayId) {
+                const bool off=(ordinal==0);
+                if(off!=gStandbyEntryPending) {
+                    __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                    __atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                }
+                gStandbyEntryPending=gBlankIntentStandbyOff=off;
+                __atomic_store_n(&native_legacy_panel_off,off?1u:0u,__ATOMIC_RELEASE);
+                if(off) {
+                    StandbySpinGuard life(lifecycleLock);
+                    pmOffAckEpoch=__atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE);
+                    ++pmOffPendingAcks;
+                    *outAsyncPmAck=true;
+                }
+                return;
+            }
+        }
+        ensurePmCalloutsAllocated();
+        if(ordinal==0) {
+            panelPowerOff=true;standbyRequested=true;displayAwakeConfirmed=false;
+            IOLock *lock=standbyNotifyLock();
+            if(lock)IOLockLock(lock);
+            bool notifyNow=false;
+            bool deferSyncOff=false;
+            bool countedWaiter=false;
+            bool asyncAck=false;
+            uint64_t standbyGen=0ull,standbyEpoch=0ull;
+            thread_call_t enterStandbyCall=nullptr;
+            {
+                StandbySpinGuard guard(gBlankIntentLock);
+                if(ownsBlankIntentLocked()) {
+                    __atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);
+                    __atomic_store_n(&notifyOnlyWakePending,false,__ATOMIC_RELEASE);
+                    const bool alreadyPending=gStandbyEntryPending;
+                    gBlankIntentStandbyOff=true;
+                    uint64_t curBlankEpoch=__atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE);
+                    if(!alreadyPending) {
+                        standbyEpoch=__atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                        curBlankEpoch=__atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                    } else {
+                        standbyEpoch=__atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE);
+                    }
+                    standbyGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
+                    if(!standbyHardwareBarriersActive()) {
+                        gStandbyEntryPending=false;
+                        if(&sheng_display_standby_notify)gPhysicalStandbyOff=true;
+                        notifyNow=true;
+                        StandbySpinGuard lguard(lifecycleLock);
+                        if(pmWakePendingAcks && pmWakeAckEpoch!=curBlankEpoch)
+                            promotePmAcksLocked(pmWakePendingAcks);
+                    } else {
+                        gStandbyEntryPending=true;
+                        StandbySpinGuard lguard(lifecycleLock);
+                        if(pmWakePendingAcks && pmWakeAckEpoch!=curBlankEpoch)
+                            promotePmAcksLocked(pmWakePendingAcks);
+                        if(allowSyncOffGate && outDeferStandbyOff && !pmTransitionClosing) {
+                            __atomic_add_fetch(&pmOffWaiters,1u,__ATOMIC_SEQ_CST);
+                            countedWaiter=true;
+                            deferSyncOff=true;
+                        } else if(outAsyncPmAck) {
+                            if(pmOffPendingAcks && pmOffAckEpoch!=standbyEpoch)
+                                promotePmAcksLocked(pmOffPendingAcks);
+                            const bool workerAdmitted=admitStandbyWorkerLifeLocked(standbyGen,standbyEpoch,&enterStandbyCall);
+                            if(workerAdmitted || pmTransitionClosing) {
+                                pmOffAckEpoch=standbyEpoch;
+                                ++pmOffPendingAcks;
+                                asyncAck=true;
+                            }
+                        } else {
+                            (void)admitStandbyWorkerLifeLocked(standbyGen,standbyEpoch,&enterStandbyCall);
+                        }
+                    }
+                }
+            }
+            if(lock) {
+                if(notifyNow && &sheng_display_standby_notify)sheng_display_standby_notify(true);
+                IOLockUnlock(lock);
+            }
+            if(notifyNow) {
+                StandbySpinGuard guard(gBlankIntentLock);
+                const uint64_t curAwakeEpoch=__atomic_load_n(&gAwakeStandbyEpoch,__ATOMIC_ACQUIRE);
+                const bool pendingNow=gStandbyEntryPending;
+                StandbySpinGuard lguard(lifecycleLock);
+                if(pmOffPendingAcks && (!pendingNow || pmOffAckEpoch!=curAwakeEpoch))
+                    promotePmAcksLocked(pmOffPendingAcks);
+            }
+            enterAdmittedWorker(enterStandbyCall);
+            scheduleOrFlushReadyPmAcks(callerFlushesReadyAcks);
+            if(deferSyncOff && outDeferStandbyOff) {
+                *outDeferStandbyOff=true;
+                if(outCountedWaiter)*outCountedWaiter=countedWaiter;
+                if(outOpGen)*outOpGen=standbyGen;
+                if(outOpEpoch)*outOpEpoch=standbyEpoch;
+            } else if(asyncAck && outAsyncPmAck) {
+                *outAsyncPmAck=true;
+            }
+        } else if(ordinal==1) {
+            panelPowerOff=false;
+            // A queued non-blank swap overrides a later-validated black frame's blank intent on PM-on (M3).
+            const bool queuedNonBlank=queueHasNonBlankAfter(nullptr);
+            IOLock *lock=standbyNotifyLock();
+            if(!lock)return;
+            IOLockLock(lock);
+            bool isOwner=false;
+            bool blanked=false;
+            bool needOffGateWake=false;
+            bool runDirectOffGateWake=false;
+            bool asyncWakeAck=false;
+            bool countedWakeWaiter=false;
+            uint64_t notifyEpoch=0ull,wakeGen=0ull;
+            thread_call_t enterWakeCall=nullptr;
+            {
+                StandbySpinGuard guard(gBlankIntentLock);
+                if(ownsBlankIntentLocked()) {
+                    isOwner=true;
+                    blanked=__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE);
+                    if(blanked && queuedNonBlank) {
+                        __atomic_store_n(&gPanelBlanked,false,__ATOMIC_RELEASE);
+                        blanked=false;
+                    }
+                    if(!blanked) {
+                        __atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
+                        gBlankIntentStandbyOff=false;
+                        gStandbyEntryPending=false;
+                        __atomic_add_fetch(&gAwakeStandbyEpoch,1ull,__ATOMIC_ACQ_REL);
+                        notifyEpoch=__atomic_add_fetch(&gBlankIntentEpoch,1ull,__ATOMIC_ACQ_REL);
+                        wakeGen=__atomic_load_n(&startupGen,__ATOMIC_ACQUIRE);
+                        StandbySpinGuard lguard(lifecycleLock);
+                        if(pmOffPendingAcks)promotePmAcksLocked(pmOffPendingAcks);
+                        if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
+                            promotePmAcksLocked(pmWakePendingAcks);
+                    } else {
+                        notifyEpoch=__atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE);
+                    }
+                }
+            }
+            if(isOwner && !blanked) {
+                standbyRequested=false;
+                notifyWakeLocked();
+                if(&sheng_display_standby_mmio_ready &&
+                   (!&sheng_display_standby_wait_awake || !__atomic_load_n(&notifyOnlyWakePending,__ATOMIC_ACQUIRE))) {
+                    (void)displayMmioReady();
+                } else if(!systemSleepingNow()) {
+                    if(&sheng_display_standby_wait_awake) {
+                        if(allowSyncOffGate && outDeferSyncWake) {
+                            StandbySpinGuard lguard(lifecycleLock);
+                            if(!pmTransitionClosing) {
+                                __atomic_add_fetch(&pmWakeWaiters,1u,__ATOMIC_SEQ_CST);
+                                countedWakeWaiter=true;
+                                needOffGateWake=true;
+                            } else {
+                                displayAwakeConfirmed=false;
+                            }
+                        } else if(!outAsyncPmAck && canDispatchPmCallbacks()) {
+                            runDirectOffGateWake=true;
+                        } else {
+                            needOffGateWake=true;
+                            displayAwakeConfirmed=false;
+                            StandbySpinGuard lguard(lifecycleLock);
+                            const bool admitted=admitPmWakeWorkerLifeLocked(wakeGen,notifyEpoch,&enterWakeCall);
+                            if(admitted && outAsyncPmAck) {
+                                if(pmWakePendingAcks && pmWakeAckEpoch!=notifyEpoch)
+                                    promotePmAcksLocked(pmWakePendingAcks);
+                                pmWakeAckEpoch=notifyEpoch;
+                                ++pmWakePendingAcks;
+                                asyncWakeAck=true;
+                            }
+                        }
+                    } else {
+                        bool physClosed=false;
+                        {
+                            StandbySpinGuard guard(gBlankIntentLock);
+                            physClosed=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff;
+                        }
+                        displayAwakeConfirmed=!(&sheng_display_standby_notify && physClosed) && !systemSleepingNow();
+                    }
+                } else {
+                    displayAwakeConfirmed=false;
+                }
+            }
+            IOLockUnlock(lock);
+            enterAdmittedWorker(enterWakeCall);
+            scheduleOrFlushReadyPmAcks(callerFlushesReadyAcks);
+            if(!isOwner)return;
+            if(runDirectOffGateWake) {
+                completePmWakeOffGate(wakeGen,notifyEpoch);
+                return;
+            }
+            if(needOffGateWake) {
+                if(countedWakeWaiter && outDeferSyncWake) {
+                    *outDeferSyncWake=true;
+                    if(outCountedWaiter)*outCountedWaiter=true;
+                    if(outOpGen)*outOpGen=wakeGen;
+                    if(outOpEpoch)*outOpEpoch=notifyEpoch;
+                    return;
+                }
+                if(asyncWakeAck && outAsyncPmAck) {
+                    *outAsyncPmAck=true;
+                    return;
+                }
+                armWakePoll();
+                return;
+            }
+            {
+                StandbySpinGuard guard(gBlankIntentLock);
+                if(!ownsBlankIntentLocked() || __atomic_load_n(&gBlankIntentEpoch,__ATOMIC_ACQUIRE)!=notifyEpoch)
+                    return;
+            }
+            if(!blanked && displayMmioReady())resumeAfterWake();
+        }
+    }
     IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
-        if(!logicalPM)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
+        PmCallGuard pmGuard(this);
+        if(!pmGuard.canUseLogicalPm)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         if(ordinal>1 || !bootMapping){native_legacy_pm_observed(3,kIOReturnUnsupported,ordinal);return kIOReturnUnsupported;}
         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
+        ensurePmCalloutsAllocated();
         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         if(status==kIOReturnSuccess) {
-            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}
-            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}
+            IOWorkLoop *loop=getWorkLoop();
+            const bool canSyncWaitOffGate=canDispatchPmCallbacks();
+            struct Args {
+                NativeLegacyDisplay *display;
+                unsigned long ordinal;
+                bool canSyncWaitOffGate;
+                bool deferStandbyOff;
+                bool asyncPmAck;
+                bool countedWaiter;
+                bool deferSyncWake;
+                uint64_t opGen;
+                uint64_t opEpoch;
+            } args={this,ordinal,canSyncWaitOffGate,false,false,false,false,0ull,0ull};
+            auto apply=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
+                auto *a=static_cast<Args *>(a0);
+                a->display->applyPowerStateLocked(a->ordinal,a->canSyncWaitOffGate,
+                    &a->deferStandbyOff,&a->asyncPmAck,&a->countedWaiter,&a->deferSyncWake,
+                    &a->opGen,&a->opEpoch,a->canSyncWaitOffGate);
+                return kIOReturnSuccess;
+            };
+            if(loop)loop->runAction(apply,this,&args);
+            else apply(this,&args,nullptr,nullptr,nullptr);
+            if(canSyncWaitOffGate)flushReadyPmAcksOffGate();
+            if(args.deferStandbyOff) {
+                completeStandbyOffOffGate(args.opGen,args.opEpoch);
+                if(args.countedWaiter)__atomic_sub_fetch(&pmOffWaiters,1u,__ATOMIC_SEQ_CST);
+            } else if(args.deferSyncWake) {
+                completePmWakeOffGate(args.opGen,args.opEpoch);
+                if(args.countedWaiter)__atomic_sub_fetch(&pmWakeWaiters,1u,__ATOMIC_SEQ_CST);
+            } else if(args.asyncPmAck) {
+                status=kPmAsyncAckUs;
+            }
         }
         native_legacy_pm_observed(4,status,ordinal);return status;
     }
@@ -2806,7 +4439,6 @@ public:
         do {
             rekick=false;
             kickOnce();
-            gpuBypass=false;
         } while(rekick && !transferred);
         kicking=false;
     }
@@ -2847,6 +4479,14 @@ public:
                     native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;
                 }
                 if(snapshotPin.deferFallbackKickIfActive())return true;
+                if(hasActiveGpuPresenter())return true;
+                if(!directBoot) {
+                    const WakeStatus ws=waitDisplayAwake();
+                    if(ws!=WakeStatus::Ready) {
+                        if(ws==WakeStatus::Deferred || systemSleepingNow())(void)armWakePoll();
+                        return true;
+                    }
+                }
                 if(!native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
                 if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                     bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
@@ -2855,6 +4495,10 @@ public:
                 __asm__ volatile("dsb sy" ::: "memory");
                 const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
                 if(backendActive && ops && ops->blank) {
+                    if(!displayMmioReady()) {
+                        (void)armWakePoll();
+                        return true;
+                    }
                     const bool wasLive=!directBoot;
                     latchCoarseWake=false;
                     if(latchTimer)latchTimer->cancelTimeout();
@@ -2892,23 +4536,26 @@ public:
                 stat(8);note(8,-1,request);
                 native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
                 finishTransfer(request,false,mach_absolute_time());
-                if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
+                notifyStandbyIfStillBlanked(request);
                 return true;
             }
             if(!gpuBypass && !native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
+            const WakeStatus ws=waitDisplayAwake();
+            if(ws!=WakeStatus::Ready) {
+                if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
+                return true;
+            }
             const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
             if(directBoot) {
                 hasBackendLayout=false;
                 if(ops && ops->blank)(void)ops->blank(ops->context,false);
             }
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
             bool armedVblankForCounter=false;
             if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
-                if(backendActive && gopHwVblank && &sheng_dpu_vblank_arm) {
-                    sheng_dpu_vblank_arm(true);
-                    armedVblankForCounter=true;
+                if(backendActive && gopHwVblank && displayMmioReady()) {
+                    if(armVblankFor(vblankOwnerId,true))armedVblankForCounter=true;
                 }
                 const uint32_t fc=ops->frameCounter(ops->context);
                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
@@ -2934,8 +4581,8 @@ public:
             }
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
-            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
-                sheng_dpu_vblank_arm(false);
+            if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {
+                (void)armVblankFor(vblankOwnerId,false);
             }
             transferred=true;finishTransfer(request,true,mach_absolute_time());
             mlSyncValidatedState();
@@ -3033,6 +4680,13 @@ public:
                 transferred=true;
                 return true;
             }
+            // Confirm hardware is awake BEFORE unblanking, arming VBlank, or reading frameCounter/MMIO.
+            const WakeStatus ws=waitDisplayAwake();
+            if(ws!=WakeStatus::Ready) {
+                mlReleaseReservations();
+                if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
+                return true;
+            }
             if(directBoot) {
                 hasBackendLayout=false;
                 if(ops && ops->blank)(void)ops->blank(ops->context,false);
@@ -3040,14 +4694,12 @@ public:
             // Every DPU commit (including single-plane cursor/overlay or background-only updates)
             // must wait for hardware CTL_FLUSH latch before retiring so the next swap cannot
             // overwrite SSPP/LM/CTL shadow registers or pendingFlushMask mid-frame.
-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
             bool armedVblankForCounter=false;
             if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
-                if(backendActive && gopHwVblank && &sheng_dpu_vblank_arm) {
-                    sheng_dpu_vblank_arm(true);
-                    armedVblankForCounter=true;
+                if(backendActive && gopHwVblank && displayMmioReady()) {
+                    if(armVblankFor(vblankOwnerId,true))armedVblankForCounter=true;
                 }
                 const uint32_t fc=ops->frameCounter(ops->context);
                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
@@ -3083,8 +4735,8 @@ public:
             }
             ml->pendingHasCounter=false;
             ml->pendingStartCounter=0u;
-            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
-                sheng_dpu_vblank_arm(false);
+            if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {
+                (void)armVblankFor(vblankOwnerId,false);
             }
         }
         mlReleaseReservations();
@@ -3104,7 +4756,7 @@ public:
     void kickOnce() {
         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
         stat(1);
-        if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
+        if(enabled!=1 || !logicalPmReady() || !bootMapping || !primary){stat(3);return;}
         if(transferred) {
             if(!ml && gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
                 tryStageNext();
@@ -3113,9 +4765,21 @@ public:
             stat(2);return;
         }
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
-        if(!request || !isValidated(request)){stat(4);return;}
+        if(!request){stat(4);return;}
+        // Complete a confirmed request previously displaced by a priority swap (M7).
+        uint64_t deferredConfirmedTime=0;
+        if(takeConfirmedDeferred(request,&deferredConfirmedTime)) {
+            if(!retireSwap(request,true,deferredConfirmedTime)) {
+                saveConfirmedDeferred(request,deferredConfirmedTime);
+            } else {
+                kickSwapQueue();
+            }
+            return;
+        }
+        if(!isValidated(request)){stat(4);return;}
         if(presentNotDue(request))return;
         if(ml && kickOnceMultiLayer(request))return;
+        if(gpuBypassNext){gpuBypassNext=false;gpuBypass=true;}
         // This bounded first-frame transfer preserves the original queue's
         // resource ownership. Separately gated retirement follows the copy;
         // neither path signals a hardware fence, announces a vblank or
@@ -3136,6 +4800,14 @@ public:
                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
             }
             if(snapshotPin.deferFallbackKickIfActive())return;
+            if(hasActiveGpuPresenter())return;
+            if(!directBoot) {
+                const WakeStatus ws=waitDisplayAwake();
+                if(ws!=WakeStatus::Ready) {
+                    if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
+                    return;
+                }
+            }
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
@@ -3151,7 +4823,7 @@ public:
             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
             finishTransfer(request,false,mach_absolute_time());
-            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
+            notifyStandbyIfStillBlanked(request);
             return;
         }
         if(!surface->metaCast("IOSurface"))return;
@@ -3213,6 +4885,11 @@ public:
             const int slot=directSlot(surface,memory);
             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
             if(slot>=0) {
+                const WakeStatus ws=waitDisplayAwake();
+                if(ws!=WakeStatus::Ready) {
+                    if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
+                    return;
+                }
                 if(phase1) {
                     bool obs5Valid=false, readErr=false;
                     if(!directSlots[slot].ubwc.active) {
@@ -3225,7 +4902,6 @@ public:
                 }
                 noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
-                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
                 flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 if(phase1) {
@@ -3246,12 +4922,23 @@ public:
             if(!gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
         }
         if(snapshotPin.deferFallbackKickIfActive())return;
-        if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+        if(hasActiveGpuPresenter())return;
+        {
+            const WakeStatus ws=waitDisplayAwake();
+            if(ws!=WakeStatus::Ready) {
+                if(ws==WakeStatus::Deferred || systemSleepingNow())(void)armWakePoll();
+                return;
+            }
+        }
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
-        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
-            // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+        const bool bypassThisFrame=gpuBypass;
+        gpuBypass=false;
+        gpuPrevShadowValid=shadowValid;
+        if(nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+            // The GPU writes the scanout memory behind the CPU's back: prior shadow state was
+            // saved above so an undelivered withdrawal can restore it safely (m2).
             native_legacy_swap_stage(1);countFormat(half?7:6);
             obsPath(half?3:2);
             shadowValid=false;gpuRequest=request;gpuTraceRequest=traceId(request);gpuLength=length;transferred=true;
@@ -3346,24 +5033,45 @@ public:
         finishTransfer(request,false,mach_absolute_time());
     }
     // The GPU client reported its copy (status 0) or lost it. Success retires the swap like a finished copy; anything else uses the CPU copy.
-    void finishGpuSwap(int status) {
+    bool finishGpuSwap(int status) {
         const OriginalLegacySwapRequest *request=gpuRequest;
-        if(!request)return;
+        const bool hadPresenter=(gpuPresenter!=nullptr);
+        const bool wasDelivered=__atomic_load_n(&gpuDelivered,__ATOMIC_ACQUIRE);
+        // A delivered or completing offer keeps gpuPresenter after family cancellation.
+        // Its callback releases gpuPresenter and resumes deferred swaps without retiring a new head.
+        if(!request && !hadPresenter)return false;
+        if(hadPresenter) {
+            OSSafeReleaseNULL(gpuPresenter);
+            __atomic_sub_fetch(&gActiveGpuPresenters,1u,__ATOMIC_SEQ_CST);
+        }
+        __atomic_store_n(&gpuDelivered,false,__ATOMIC_RELEASE);
+        if(status==0 || wasDelivered)shadowValid=false;
+        else shadowValid=gpuPrevShadowValid;
+        gpuPrevShadowValid=false;
+        if(!request) {
+            if(!isStoppingOrStopped() && !transferred && pendingSwapRequest())kickSwapQueue();
+            return hadPresenter;
+        }
         gpuRequest=nullptr;
         if(gpuRetired) {
             // The swap retired when the client took it; its copy ending only releases the next frame. A failed copy loses this frame
-            // (the next one takes the CPU copy).
+            // (the next validated fallback attempt takes the CPU copy via gpuBypassNext).
             gpuRetired=false;
             if(status==0)native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);
-            else {native_legacy_early_failures=native_legacy_early_failures+1;native_legacy_gpu_fallback_observed(status);gpuBypass=true;}
-            transferred=false;kickSwapQueue();return;
+            else {native_legacy_early_failures=native_legacy_early_failures+1;native_legacy_gpu_fallback_observed(status);gpuBypassNext=true;}
+            transferred=false;
+            if(!isStoppingOrStopped())kickSwapQueue();
+            return hadPresenter;
         }
         if(status==0) {
             native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);
-            finishTransfer(request,true,mach_absolute_time());return;
+            finishTransfer(request,true,mach_absolute_time());
+            return hadPresenter;
         }
         native_legacy_gpu_fallback_observed(status);
-        transferred=false;gpuBypass=true;kickSwapQueue();
+        transferred=false;gpuBypassNext=true;
+        if(!isStoppingOrStopped())kickSwapQueue();
+        return hadPresenter;
     }
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
     uint64_t pendingSwapTime;    // no initializer: IOKit objects are zero-allocated
@@ -3432,18 +5140,30 @@ public:
         disarmFenceWatch();
         if(fenceTimer)fenceTimer->cancelTimeout();
         if(latchTimer)latchTimer->cancelTimeout();
-        if(latchRequest && phase1){Phase1Write update;obsInc(4);}
+        if(wakeTimer)wakeTimer->cancelTimeout();
+        wakePollArmed=false;
+        wakePollAttempts=0;
+        latchSuspended=false;
+        latchLateLogged=false;
+        if(latchRequest) {
+            if(pendingSlot>=0 && pendingSlot<32)unconfirmedSlotMask|=(1u<<unsigned(pendingSlot));
+            if(ml)for(unsigned l=0;l<native_dpu::kMaxLayers;++l)if(ml->pendingSlots[l]>=0 && ml->pendingSlots[l]<32)unconfirmedSlotMask|=(1u<<unsigned(ml->pendingSlots[l]));
+            if(phase1){Phase1Write update;obsInc(4);}
+        }
         latchRequest=nullptr;pendingSlot=-1;pendingE1={};
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         clearStaged();
         for(auto &tk:takenSwaps)tk={};
+        for(auto &cd:confirmedDeferred)cd={};
         scanReturn.reset();
         snapshotPin.cancelPendingWork();
         fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         hasBackendLayout=false;
         resetMultiLayerOnCancel();
         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
-        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
+        cancelGpuSwap();
+        gpuBypass=false;gpuBypassNext=false;
+        transferred=false;pendingSwapTime=0;timedKickDeferred=false;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
         // true. The virtual-machine display answers false, as a display with no timing generator does.
@@ -3465,18 +5185,30 @@ public:
         disarmFenceWatch();
         if(fenceTimer)fenceTimer->cancelTimeout();
         if(latchTimer)latchTimer->cancelTimeout();
-        if(latchRequest && phase1){Phase1Write update;obsInc(4);}
+        if(wakeTimer)wakeTimer->cancelTimeout();
+        wakePollArmed=false;
+        wakePollAttempts=0;
+        latchSuspended=false;
+        latchLateLogged=false;
+        if(latchRequest) {
+            if(pendingSlot>=0 && pendingSlot<32)unconfirmedSlotMask|=(1u<<unsigned(pendingSlot));
+            if(ml)for(unsigned l=0;l<native_dpu::kMaxLayers;++l)if(ml->pendingSlots[l]>=0 && ml->pendingSlots[l]<32)unconfirmedSlotMask|=(1u<<unsigned(ml->pendingSlots[l]));
+            if(phase1){Phase1Write update;obsInc(4);}
+        }
         latchRequest=nullptr;pendingSlot=-1;pendingE1={};
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         clearStaged();
         for(auto &tk:takenSwaps)tk={};
+        for(auto &cd:confirmedDeferred)cd={};
         scanReturn.reset();
         snapshotPin.cancelPendingWork();
         fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         hasBackendLayout=false;
         resetMultiLayerOnCancel();
         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
-        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
+        cancelGpuSwap();
+        gpuBypass=false;gpuBypassNext=false;
+        transferred=false;pendingSwapTime=0;timedKickDeferred=false;
         IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
     }
 #endif
@@ -3626,7 +5358,7 @@ public:
         OSObject *firstSurface=nullptr;unsigned reason=1;bool accepted=false;
         ValidatedPlan plan={};
         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
-        if(enabled==1 && logicalPM && primary && bootMapping && request && ml) {
+        if(enabled==1 && logicalPmReady() && primary && bootMapping && request && ml) {
             reason=2;
             OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
             firstSurface=surfaces[0];
@@ -3826,13 +5558,19 @@ public:
             }
         }
         if(accepted) {
+            const bool hasBlankIntent=(reason==5 || reason==0);
+            const bool wantBlank=(reason==5 && (plan.background & 0x00ffffffu)==0u);
+            if(!publishValidationBlankIntent(wantBlank,hasBlankIntent,request,&plan)) {
+                accepted=false;
+                reason=1;
+                removeValidated(request);
+            } else {
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-            handOffConsole();
+                handOffConsole();
 #endif
-            if(reason==5 && (plan.background & 0x00ffffffu)==0u){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
-            else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
-            mlStoreValidatedPlan(request,plan);stat(0);note(1,-1,request);
-            const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
+                stat(0);note(1,-1,request);
+                const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
+            }
         } else {
             removeValidated(request);
         }
@@ -3851,7 +5589,7 @@ public:
         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
-        if(enabled==1 && logicalPM && primary && bootMapping && request) {
+        if(enabled==1 && logicalPmReady() && primary && bootMapping && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
@@ -3899,12 +5637,19 @@ public:
             }
         }
         if(accepted){
+            const bool hasBlankIntent=(reason==5 || reason==0);
+            const bool wantBlank=(reason==5);
+            if(!publishValidationBlankIntent(wantBlank,hasBlankIntent,request,nullptr)) {
+                accepted=false;
+                reason=1;
+                removeValidated(request);
+            } else {
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-            handOffConsole();
+                handOffConsole();
 #endif
-            if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
-            else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
-            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+                stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
+            }
+        }
         else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
     }
@@ -4258,4 +6003,9 @@ extern "C" void native_legacy_direct_snapshot(void) {
     IOLockUnlock(lock);
 }
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
+extern "C" bool native_legacy_gpu_offer_admit(void *display) {return display && static_cast<NativeLegacyDisplay *>(display)->admitGpuOffer();}
+extern "C" void native_legacy_gpu_bind(void *display,IOService *presenter) {if(display && presenter)static_cast<NativeLegacyDisplay *>(display)->bindGpuPresenter(presenter);}
+extern "C" __attribute__((visibility("hidden"))) void native_legacy_gpu_delivered(void *display) {
+    if(display)static_cast<NativeLegacyDisplay *>(display)->markGpuDelivered();
+}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
