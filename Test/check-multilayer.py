@@ -427,6 +427,7 @@ struct Display {
     bool hasActiveGpuPresenter() const { return gpuPresenter != nullptr; }
     bool systemSleepingNow() const { return sleeping; }
     bool displayMmioReady() const { return mmioReady && !sleeping; }
+    bool displayHardwareReady() const { return displayMmioReady(); }
     bool armWakePoll() { wakePollArmed = true; ++wakePollArms; if (latchTimer) latchTimer->setTimeoutUS(10000); return latchTimer != nullptr; }
     void wakePollTick() { wakePollArmed = false; ++wakePollTicks; }
     bool latchSuspended = false, latchLateLogged = false;
