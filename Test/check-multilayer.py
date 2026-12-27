@@ -268,7 +268,7 @@ static void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *outNs) { *outNs 
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *outAbs) { *outAbs = (ns * 24ULL) / 1000ULL; }
 static bool gVblankArmed = false;
 static unsigned gVblankArmTrueCalls = 0, gVblankArmFalseCalls = 0, gStandbyWaitCalls = 0;
-static unsigned gEventSeq = 0, gLastStandbySeq = 0, gFirstVblankArmTrueSeq = 0, gLastFcSeq = 0, gLastPresentSeq = 0;
+static unsigned gEventSeq = 0, gLastStandbySeq = 0, gFirstVblankArmTrueSeq = 0, gLastFcSeq = 0, gLastPresentSeq = 0, gLastBlankFalseSeq = 0;
 static uint64_t gHwVblankLastAbs = 0;
 static bool gFcRequiresVblankArmed = false;
 static uint64_t gFcMaxAgeUs = 33333ULL; // ~4 * 8.333 ms (matches QCOM_DPU9_VBLANK_STALE_NS)
@@ -285,10 +285,11 @@ static void sheng_dpu_vblank_arm(bool en) {
     }
 }
 static uint64_t sheng_dpu_vblank_last_abs(void) { return gHwVblankLastAbs; }
-static void sheng_display_standby_notify(bool) {}
-static void sheng_display_standby_wait_awake(void) {
+static bool gStandbyWaitReturn = true;
+static bool sheng_display_standby_wait_awake(void) {
     ++gStandbyWaitCalls;
     gLastStandbySeq = ++gEventSeq;
+    return gStandbyWaitReturn;
 }
 static void native_legacy_vsync_notify(void *, uint64_t, uint64_t, uint64_t) {}
 static void native_legacy_vsync_observed(unsigned, unsigned) {}
@@ -377,9 +378,14 @@ static void mockReserveScanout(void *, const native_dpu::SurfaceKey *, uint32_t 
     ++gB.reserveCalls;
     gB.lastReserveCount = count;
 }
+static bool armVblankFor(uint64_t, bool en) {
+    sheng_dpu_vblank_arm(en);
+    return true;
+}
 static bool mockBlank(void *, bool on) {
     ++gB.blankCalls;
     gB.lastBlank = on;
+    if (!on) gLastBlankFalseSeq = ++gEventSeq;
     if (on) {
         gB.pendingFlushMask = (1u << 17) | (1u << 6);
         gB.ctlFlushReg = gB.pendingFlushMask;
@@ -410,6 +416,49 @@ struct Display {
     bool directOn = true, directBoot = false, backendActive = true, hasBackendLayout = false, gopHwVblank = false, phase1 = false, latchCoarseWake = false;
     bool gopVsyncPll = false, gopLatch2Stage = false, vsyncArmed = false, vsyncWantedFlag = false;
     bool timedKickDeferred = false, stagedReady = false, hasPrevConfirmedHash = false;
+    bool wakePollArmed = false, sleeping = false, mmioReady = true;
+    void *gpuPresenter = nullptr;
+    enum class WakeStatus : uint8_t { Ready, Deferred, Failed };
+    WakeStatus forcedWakeStatus = WakeStatus::Ready;
+    bool useForcedWakeStatus = false;
+    unsigned wakePollArms = 0, wakePollTicks = 0, blankIntentCalls = 0, standbyIfBlankedCalls = 0;
+    bool lastBlankIntent = false;
+    bool logicalPmReady() const { return logicalPM; }
+    bool hasActiveGpuPresenter() const { return gpuPresenter != nullptr; }
+    bool systemSleepingNow() const { return sleeping; }
+    bool displayMmioReady() const { return mmioReady && !sleeping; }
+    bool armWakePoll() { wakePollArmed = true; ++wakePollArms; if (latchTimer) latchTimer->setTimeoutUS(10000); return latchTimer != nullptr; }
+    void wakePollTick() { wakePollArmed = false; ++wakePollTicks; }
+    bool latchSuspended = false, latchLateLogged = false;
+    unsigned wakePollAttempts = 0;
+    uint32_t unconfirmedSlotMask = 0;
+    uint64_t vblankOwnerId = 1;
+    struct ConfirmedDeferred { const OriginalLegacySwapRequest *request; uint64_t confirmedTime; } confirmedDeferred[4] = {};
+    bool isConfirmedDeferred(const OriginalLegacySwapRequest *r) const {
+        for (const auto &e : confirmedDeferred) if (r && e.request == r) return true;
+        return false;
+    }
+    void saveConfirmedDeferred(const OriginalLegacySwapRequest *r, uint64_t t) {
+        confirmedDeferred[0] = {r, t};
+    }
+    static bool retirementEnabled(bool force) { return force; }
+    WakeStatus waitDisplayAwake() {
+        if (useForcedWakeStatus) return forcedWakeStatus;
+        return sheng_display_standby_wait_awake() ? WakeStatus::Ready : WakeStatus::Failed;
+    }
+    bool publishValidationBlankIntent(bool blank, bool hasBlankIntent = true,
+                                      const OriginalLegacySwapRequest *storeReq = nullptr,
+                                      const void *storePlanPtr = nullptr) {
+        if (hasBlankIntent) {
+            ++blankIntentCalls; lastBlankIntent = blank;
+            gPanelBlanked = blank;
+            native_legacy_panel_off = blank ? 1u : 0u;
+        }
+        if (storeReq && storePlanPtr)
+            mlStoreValidatedPlan(storeReq, *static_cast<const ValidatedPlan *>(storePlanPtr));
+        return true;
+    }
+    void notifyStandbyIfStillBlanked(const OriginalLegacySwapRequest *) { ++standbyIfBlankedCalls; }
     int shownSlot = -1, pendingSlot = -1, stagedSlot = -1;
     uint32_t shownStride = 0, pendingObs5FrameId = 0, pendingFenceWaitUs = 0, obsContentGen = 0;
     uint8_t pendingDigestFlags = 0;
@@ -1500,6 +1549,107 @@ int main() {
         d.vsyncWantedFlag = false;
     }
 
+    // Test 7i: PM wake ordering, Deferred/Failed sleep gating, latchTick MMIO guard, and gpuPresenter blank deferral.
+    {
+        uint32_t sRects[4][4] = {{0, 0, 1206, 2622}, {}, {}, {}};
+        uint32_t dRects[4][4] = {{0, 0, 1206, 2622}, {}, {}, {}};
+        OSObject *hvSurfs[4] = {&sFull, nullptr, nullptr, nullptr};
+
+        // Deferred wake on active swap: MUST NOT call ops->blank(false), frameCounter, or present; MUST release reservations & arm wake poll.
+        auto reqDef = makeMlReq(hvSurfs, sRects, dRects, 0x8000000fU, 0x8000000eU, 0xff000000U);
+        assert(d.validateSwapMultiLayer(&reqDef));
+        d.directBoot = true;
+        d.useForcedWakeStatus = true;
+        d.forcedWakeStatus = Display::WakeStatus::Deferred;
+        const unsigned blanksBefore = gB.blankCalls, presentsBefore = gB.presentCalls;
+        d.wakePollArms = 0;
+        assert(d.kickOnceMultiLayer(&reqDef));
+        assert(gB.blankCalls == blanksBefore && gB.presentCalls == presentsBefore);
+        assert(state.reservedSlotMask == 0u && d.wakePollArms == 1u && !d.transferred && d.latchRequest == nullptr);
+
+        // Failed wake (e.g., sleeping) on active swap: MUST NOT touch ops->blank(false) or present.
+        d.forcedWakeStatus = Display::WakeStatus::Failed;
+        assert(d.kickOnceMultiLayer(&reqDef));
+        assert(gB.blankCalls == blanksBefore && gB.presentCalls == presentsBefore && !d.transferred);
+
+        // Ready wake from directBoot with HW VBlank enabled: verify strict ordering
+        // waitDisplayAwake() < blank(false) < vblankArm(true) < frameCounter() < present() (m7).
+        d.useForcedWakeStatus = false;
+        d.gopHwVblank = true;
+        gVblankArmed = false;
+        gLastStandbySeq = gLastBlankFalseSeq = gFirstVblankArmTrueSeq = gLastFcSeq = gLastPresentSeq = 0;
+        assert(d.kickOnceMultiLayer(&reqDef));
+        assert(gB.blankCalls == blanksBefore + 1u && !gB.lastBlank && gB.presentCalls == presentsBefore + 1u);
+        assert(gLastStandbySeq > 0u && gLastBlankFalseSeq > gLastStandbySeq);
+        assert(gFirstVblankArmTrueSeq > gLastBlankFalseSeq && gLastFcSeq > gFirstVblankArmTrueSeq);
+        assert(gLastPresentSeq > gLastFcSeq);
+        assert(d.latchRequest == &reqDef);
+        d.gopHwVblank = false;
+
+        // latchTick() while sleeping: MUST NOT call pollLatched() or read sleeping DPU MMIO; arms wake poll instead.
+        const unsigned pollsBeforeSleep = gB.pollLatchedCalls;
+        d.sleeping = true;
+        d.wakePollArms = 0;
+        d.latchTick();
+        assert(gB.pollLatchedCalls == pollsBeforeSleep && d.latchRequest == &reqDef && d.wakePollArms == 1u && d.latchSuspended);
+        // Awake-but-MMIO-unready control (independent of sleeping, m7): MUST also suppress MMIO & keep latch suspended.
+        d.sleeping = false;
+        d.mmioReady = false;
+        d.wakePollArms = 0;
+        d.wakePollArmed = false;
+        d.latchTick();
+        assert(gB.pollLatchedCalls == pollsBeforeSleep && d.latchRequest == &reqDef && d.wakePollArms == 1u && d.latchSuspended);
+        // Pending latch after >50 ms across suspension rebases deadline and MUST NOT promote/retire (B3)!
+        d.mmioReady = true;
+        d.wakePollArmed = false;
+        gNowUs += 100000ULL; // >50 ms spent unready
+        gB.ctlFlushReg = gB.pendingFlushMask;
+        assert(d.latchStart > 0u);
+        const uint64_t oldLatchStart = d.latchStart;
+        d.latchTick();
+        assert(d.latchRequest == &reqDef && d.latchStart > oldLatchStart && !d.latchSuspended);
+        // Even after another genuine >50 ms awake with flush still pending, MUST NOT retire unconfirmed!
+        gNowUs += 60000ULL;
+        const unsigned relBefore = gB.scanoutReleasedCalls;
+        d.latchTick();
+        assert(d.latchRequest == &reqDef && gB.scanoutReleasedCalls == relBefore && d.latchLateLogged);
+        // Once hardware finally confirms latch, it promotes cleanly and clears latchLateLogged!
+        ++gB.fc;
+        gB.ctlFlushReg = 0u;
+        gNowUs += 1000ULL;
+        d.latchTick();
+        assert(d.latchRequest == nullptr && !d.latchLateLogged && gB.scanoutReleasedCalls == relBefore + 1u);
+
+        // Armed wakePoll with pending latch MUST dispatch wakePollTick() before latch processing (M1).
+        d.latchRequest = &reqDef;
+        d.wakePollArmed = true;
+        d.wakePollTicks = 0;
+        d.latchTick();
+        assert(!d.wakePollArmed && d.wakePollTicks == 1u && d.latchRequest == &reqDef);
+        d.latchRequest = nullptr;
+
+        // !latchRequest && wakePollArmed dispatches wakePollTick().
+        d.wakePollArmed = true;
+        d.wakePollTicks = 0;
+        d.latchTick();
+        assert(!d.wakePollArmed && d.wakePollTicks == 1u);
+
+        // Pure-black blank swap defers bootMapping fill while gpuPresenter != nullptr, and calls notifyStandbyIfStillBlanked() once clear.
+        OSObject *noSurfs[4] = {nullptr, nullptr, nullptr, nullptr};
+        auto reqBlank = makeMlReq(noSurfs, sRects, dRects, 0x8000000fU, 0x8000000fU, 0xff000000U);
+        d.blankIntentCalls = 0;
+        assert(d.validateSwapMultiLayer(&reqBlank) && d.blankIntentCalls == 1u && d.lastBlankIntent);
+        int dummyPresenter = 1;
+        d.gpuPresenter = &dummyPresenter;
+        d.standbyIfBlankedCalls = 0;
+        const unsigned finishBefore = d.finishCalls;
+        assert(d.kickOnceMultiLayer(&reqBlank));
+        assert(d.finishCalls == finishBefore && d.standbyIfBlankedCalls == 0u);
+        d.gpuPresenter = nullptr;
+        assert(d.kickOnceMultiLayer(&reqBlank));
+        assert(d.finishCalls == finishBefore + 1u && d.standbyIfBlankedCalls == 1u);
+    }
+
     /* Cleanup allocated mock slots cleanly for LeakSanitizer. */
     for (unsigned k = 0; k < 12; ++k) {
         if (state.slots[k].compMemory) state.slots[k].compMemory->complete();
@@ -1530,8 +1680,8 @@ with tempfile.TemporaryDirectory(prefix='gop-multilayer-') as directory:
     assert 'IOReturn getDigitalModeBlock(' in text, 'FAIL: missing macOS slot 333 getDigitalModeBlock'
     assert 'd->mlClearAllSlotAnchors();' in text, 'FAIL: missing stop() mlClearAllSlotAnchors() cleanup'
     assert 'mlLookupSlotAnchor(surf,memory)' in text, 'FAIL: missing validateSwapMultiLayer() anchor cache lookup'
-    assert 'if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}' in text, \
-        'FAIL: missing hwVblankTick() latchCoarseWake=false before latchTick()'
+    assert 'if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;wakePollArmed=false;latchTick();}' in text, \
+        'FAIL: missing hwVblankTick() latchCoarseWake=false/wakePollArmed=false before latchTick()'
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                     '-DNATIVE_LEGACY_MACOS=1',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
