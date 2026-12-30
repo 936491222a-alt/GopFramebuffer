@@ -165,6 +165,8 @@ extern "C" { volatile uint32_t native_legacy_scan_return[3]; }
 /* M4.8 Component D: 7-bin Requested_presentation lag histogram in rounded refresh periods
  * ([0..6] = {-2, -1, 0, +1, +2, +3, 4+}, [7] = unknown). */
 extern "C" { volatile uint32_t native_legacy_frame_lag[8]; }
+/* Swaps wait for their Requested_presentation (gop-timed-present). */
+extern "C" { volatile uint32_t native_legacy_timed_present; }
 /* Wave 3 R3-1 (2-stage PLL-aware latchTimer): [0] coarse_sleeps, [1] fine_polls, [2] coarse_overshoots. */
 extern "C" { volatile uint64_t native_legacy_latch_stats[3]; }
 
@@ -1160,7 +1162,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     native_dpu::FetchLayout lastBackendLayout={};
     bool hasBackendLayout=false;
     bool backendActive=false;
-    bool gopSurfaceFence=false,gopDirectPipeline=false,gopFenceIrq=false,gopTimedPresent=false,timedKickDeferred=false;
+    bool gopSurfaceFence=false,gopDirectPipeline=false,gopFenceIrq=false,timedKickDeferred=false;
     bool e1HaveSurf=false,fenceWatchArmed=false;
     uint32_t e1SurfTarget[2]={0,0},e1SurfEpoch=0;
     uint64_t e1StartUs=0,e1SurfReadyUs=0,e1GlobalReadyUs=0;
@@ -1225,8 +1227,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         static_cast<NativeLegacyDisplay *>(owner)->fenceTick(true);
     }
     bool presentNotDue(const OriginalLegacySwapRequest *request) {
-        if(!gopTimedPresent || !request || !vsyncInterval || (!vsyncArmed && !latchRequest))return false;
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(!native_legacy_timed_present || !request || !vsyncInterval || (!vsyncArmed && !latchRequest))return false;
         uint64_t requested=0;
         memcpy(&requested,reinterpret_cast<const unsigned char *>(request)+kRequestSwapInfoA,sizeof(requested));
         if(!requested)return false;
@@ -1242,10 +1243,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(native_timed_present::due(d))return false;
         timedKickDeferred=true;
         return true;
-#else
-        (void)request;
-        return false;
-#endif
     }
     uint32_t desiredDirectLayers(const NativeDpuBackendOps **outOps=nullptr) const {
         if(outOps)*outOps=nullptr;
@@ -2228,7 +2225,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
         }
         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(!pending) {
             if(!late && vsyncInterval) {
                 if(periodEst.observe(latchNow,lastConfirmedLatchAbs,vsyncInterval)) {
@@ -2250,7 +2246,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             periodEst.spanCount=0;
             lastConfirmedLatchAbs=0;
         }
-#endif
         if(phase1) {
             const uint64_t confirmNow = nowUs();
             const unsigned rate = vsyncHz ? vsyncHz : native_legacy_refresh_hz();
@@ -2636,7 +2631,7 @@ public:
         unsigned latch2Stage=1;PE_parse_boot_argn("gop-latch-2stage",&latch2Stage,sizeof(latch2Stage));
         gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
         unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
-        gopTimedPresent=(tpMode!=0);
+        native_legacy_timed_present=tpMode!=0;
         startVsync();startDirect();return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a

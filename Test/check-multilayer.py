@@ -75,10 +75,8 @@ static constexpr unsigned kRequestRect0 = 17, kRequestRect1 = 81;
 static constexpr unsigned kRequestMasks = 1144, kRequestOptions = 1156, kRequestDims = 1168;
 static constexpr unsigned kRequestSurfaces = 3336;
 static uint64_t mach_continuous_time() { return 0; }
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 static constexpr unsigned kRequestSwapInfoA = 1200;
 static uint32_t native_legacy_frame_lag[8];
-#endif
 
 struct IOLock { int dummy; };
 static void IOLockLock(IOLock *) {}
