@@ -730,9 +730,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOMemoryMap *bootMapping=nullptr;
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     bool primary=false;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     IOService *displayChild=nullptr;
-    uint32_t panelRefreshHz=0;
     uint32_t panelTimingID=kDisplayTimingID;
+#endif
+    uint32_t panelRefreshHz=0;
     bool logicalPM=false;
     bool transferred=false;
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
@@ -856,7 +858,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint32_t hz=__atomic_load_n(&panelRefreshHz,__ATOMIC_ACQUIRE);
         return hz?hz:native_legacy_refresh_hz();
     }
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     uint32_t selectedTimingID() const {return __atomic_load_n(&panelTimingID,__ATOMIC_ACQUIRE);}
+#endif
     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
@@ -6185,11 +6189,10 @@ public:
         if(colorID!=kDisplayColorID)return kIOReturnBadArgument;
         const uint32_t index=timingID-uint32_t(kDisplayTimingID);
         if(index>=kDisplayTimingCount)return kIOReturnBadArgument;
-        if(timingID!=selectedTimingID())__atomic_store_n(&gDisplayModeSwitchTime,mach_absolute_time(),__ATOMIC_RELEASE);
         const uint32_t hz=kDisplayTimingModes[index].hz;
         if(hz!=selectedRefreshHz()) {
             const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
-            if(ops && ops->setRefreshRate && !ops->setRefreshRate(ops->context,hz))return kIOReturnUnsupported;
+            if(!ops || !ops->setRefreshRate || !ops->setRefreshRate(ops->context,hz))return kIOReturnUnsupported;
             __atomic_store_n(&panelRefreshHz,hz,__ATOMIC_RELEASE);
             uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
             vsyncHz=hz;if(interval)vsyncInterval=interval;
@@ -6197,6 +6200,7 @@ public:
             periodEst.reset();lastConfirmedLatchAbs=0;vsyncPllAnchor=0;
             if(vsyncTimer)native_legacy_set_refresh_properties(this);
         }
+        if(timingID!=selectedTimingID())__atomic_store_n(&gDisplayModeSwitchTime,mach_absolute_time(),__ATOMIC_RELEASE);
         __atomic_store_n(&panelTimingID,timingID,__ATOMIC_RELEASE);
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
