@@ -2226,6 +2226,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
         if(!pending) {
+            native_legacy_swap_stage(3);
             if(!late && vsyncInterval) {
                 if(periodEst.observe(latchNow,lastConfirmedLatchAbs,vsyncInterval)) {
                     measuredPeriod=periodEst.measured;
