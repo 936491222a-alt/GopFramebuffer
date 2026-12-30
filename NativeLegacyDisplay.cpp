@@ -167,6 +167,9 @@ extern "C" { volatile uint32_t native_legacy_scan_return[3]; }
 extern "C" { volatile uint32_t native_legacy_frame_lag[8]; }
 /* Swaps wait for their Requested_presentation (gop-timed-present). */
 extern "C" { volatile uint32_t native_legacy_timed_present; }
+/* The frame whose GPU fence the display waits for: [0] its number while it is pending (0 none), [1] the time the swap asked to be shown at
+ * (mach absolute, 0 unknown). */
+extern "C" { volatile uint64_t native_legacy_fence_wait[2]; }
 /* Wave 3 R3-1 (2-stage PLL-aware latchTimer): [0] coarse_sleeps, [1] fine_polls, [2] coarse_overshoots. */
 extern "C" { volatile uint64_t native_legacy_latch_stats[3]; }
 
@@ -1226,6 +1229,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     static void fenceWakeFired(OSObject *owner,IOInterruptEventSource *,int) {
         static_cast<NativeLegacyDisplay *>(owner)->fenceTick(true);
     }
+    void fenceWaitStarted(const OriginalLegacySwapRequest *request) {
+        static uint64_t serial;
+        uint64_t requested=0;
+        if(request)memcpy(&requested,reinterpret_cast<const unsigned char *>(request)+kRequestSwapInfoA,sizeof(requested));
+        const uint64_t nowCont=mach_continuous_time(),nowAbs=mach_absolute_time(),asleep=nowCont>nowAbs?nowCont-nowAbs:0;
+        native_legacy_fence_wait[1]=requested>asleep?requested-asleep:0;
+        __atomic_store_n(&native_legacy_fence_wait[0],++serial,__ATOMIC_RELEASE);
+        if(&sheng_gpu_note_display_wait)sheng_gpu_note_display_wait();
+    }
     bool presentNotDue(const OriginalLegacySwapRequest *request) {
         if(!native_legacy_timed_present || !request || !vsyncInterval || (!vsyncArmed && !latchRequest))return false;
         uint64_t requested=0;
@@ -1846,9 +1858,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             } else {
                 *outE1={};outE1->fenceWaitUs=lastFenceWaitUs;
             }
-            fenceFor=nullptr;return true;
+            __atomic_store_n(&native_legacy_fence_wait[0],0ull,__ATOMIC_RELEASE);fenceFor=nullptr;return true;
         }
-        if(!fenceSince){fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);if(&sheng_gpu_note_display_wait)sheng_gpu_note_display_wait();}
+        if(!fenceSince){fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);fenceWaitStarted(request);}
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
         if(ns>=250000000ull && !fenceSlow) {
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
@@ -2024,9 +2036,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 *outE1={};
                 outE1->fenceWaitUs=lastFenceWaitUs;
             }
-            fenceFor=nullptr;return true;
+            __atomic_store_n(&native_legacy_fence_wait[0],0ull,__ATOMIC_RELEASE);fenceFor=nullptr;return true;
         }
-        if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);if(&sheng_gpu_note_display_wait)sheng_gpu_note_display_wait();}
+        if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);fenceWaitStarted(request);}
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
         if(ns>=250000000ull && !fenceSlow) {
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);

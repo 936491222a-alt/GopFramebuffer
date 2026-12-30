@@ -77,6 +77,7 @@ static void (*noteDisplayWait)(void) = nullptr;
 #define native_adreno_ring_done_lockfree (*queryLockfree)
 #define native_adreno_arm_display_watch (*armWatch)
 #define sheng_gpu_note_display_wait (*noteDisplayWait)
+static volatile uint64_t native_legacy_fence_wait[2];
 
 enum { GpuTraceDisplayFence = 22 };
 static unsigned lastReason;
@@ -90,6 +91,7 @@ struct Timer {
 };
 
 struct Display {
+    void fenceWaitStarted(const OriginalLegacySwapRequest *) { ++native_legacy_fence_wait[0]; if (noteDisplayWait) noteDisplayWait(); }
     struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint32_t pages; uint64_t used, physical, midPhysical, lastPhysical, anchorPhysical; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
