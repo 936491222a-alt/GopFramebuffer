@@ -51,19 +51,22 @@ harness = r'''
 
 using IOReturn = int32_t;
 static constexpr IOReturn kIOReturnSuccess = 0;
+static constexpr IOReturn kIOReturnError = -536870212;
+static constexpr IOReturn kIOReturnNoMemory = -536870211;
 static constexpr IOReturn kIOReturnBadArgument = -536870206;
 static constexpr IOReturn kIOReturnUnsupported = -536870201;
 
 static unsigned gSetMatrixCalls, gGetMatrixCalls, gSwapMatrixCalls;
 static uint32_t gSetMatrixLoc, gGetMatrixLoc, gSwapMatrixFunc, gSwapMatrixFlags;
+static int gSetMatrixRc = 0, gGetMatrixRc = 0, gSwapMatrixRc = 0;
 extern "C" int sheng_dpu9_set_matrix(uint32_t loc, const void *) {
-    ++gSetMatrixCalls; gSetMatrixLoc = loc; return 0;
+    ++gSetMatrixCalls; gSetMatrixLoc = loc; return gSetMatrixRc;
 }
 extern "C" int sheng_dpu9_get_matrix(uint32_t loc, void *) {
-    ++gGetMatrixCalls; gGetMatrixLoc = loc; return 0;
+    ++gGetMatrixCalls; gGetMatrixLoc = loc; return gGetMatrixRc;
 }
 extern "C" int sheng_dpu9_set_swap_matrix(const void *, uint32_t func, uint32_t flags) {
-    ++gSwapMatrixCalls; gSwapMatrixFunc = func; gSwapMatrixFlags = flags; return 0;
+    ++gSwapMatrixCalls; gSwapMatrixFunc = func; gSwapMatrixFlags = flags; return gSwapMatrixRc;
 }
 
 struct BootArgMock {
@@ -98,10 +101,28 @@ int main() {
         assert(d.setGammaTable(reinterpret_cast<void *>(0x1000)) == kIOReturnSuccess);
         assert(d.swapSetColorMatrix(reinterpret_cast<void *>(0x2000), 1, 2) == kIOReturnSuccess);
         uint32_t matrix[18] = {};
+        assert(d.getMatrix(0, nullptr) == kIOReturnBadArgument);
         assert(d.getMatrix(0, matrix) == kIOReturnSuccess);
         assert(d.setMatrix(0, matrix) == kIOReturnSuccess);
+        assert(d.setMatrix(0, nullptr) == kIOReturnSuccess);
         assert(gGetMatrixCalls == 1 && gGetMatrixLoc == 0);
-        assert(gSetMatrixCalls == 1 && gSetMatrixLoc == 0);
+        assert(gSetMatrixCalls == 2 && gSetMatrixLoc == 0);
+        // Propagate backend errno (12 -> NoMemory, 22 -> BadArgument, other -> Error).
+        gSetMatrixRc = 12;
+        assert(d.setMatrix(1, matrix) == kIOReturnNoMemory);
+        gSetMatrixRc = 22;
+        assert(d.setMatrix(1, matrix) == kIOReturnBadArgument);
+        gSetMatrixRc = 5;
+        assert(d.setMatrix(1, matrix) == kIOReturnError);
+        gSetMatrixRc = 0;
+        gGetMatrixRc = 12;
+        assert(d.getMatrix(2, matrix) == kIOReturnNoMemory);
+        gGetMatrixRc = 22;
+        assert(d.getMatrix(2, matrix) == kIOReturnBadArgument);
+        gGetMatrixRc = 0;
+        gSwapMatrixRc = 22;
+        assert(d.swapSetColorMatrix(matrix, 1, 2) == kIOReturnBadArgument);
+        gSwapMatrixRc = 0;
         // Boot-arg lookup is cached on first call.
         assert(gBootArg.calls == 1);
 

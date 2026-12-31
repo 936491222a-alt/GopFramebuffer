@@ -1415,9 +1415,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
             native_legacy_vsync_observed(1,vsyncHz);
             vsyncNext=now+vsyncInterval;
-            // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
-            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
-            vsyncTimer->wakeAtTime(now+wd);
+            // Keep software timer strictly as a dynamic (>1 frame + margin) watchdog fallback while HW VBlank drives vsync.
+            vsyncTimer->wakeAtTime(now+hwVblankWatchdogAbs());
             if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
         } else if(vsyncArmed && !vsyncWanted()) {
             vsyncArmed=false;
@@ -1431,6 +1430,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!vsyncWanted() && !latchRequest && !timedKickDeferred) {
             (void)armVblankFor(vblankOwnerId,false);
         }
+    }
+    uint64_t hwVblankWatchdogAbs() const {
+        // Must stay strictly above one active frame period (e.g. 33.33 ms at 30 Hz)
+        // plus scheduling margin so software fallback never fires ahead of real HW VBlank.
+        const uint64_t frameNs = vsyncHz ? (1000000000ull / vsyncHz) : 16666667ull;
+        const uint64_t marginNs = (frameNs / 4ull > 8000000ull) ? (frameNs / 4ull) : 8000000ull;
+        const uint64_t wdNs = (frameNs + marginNs > 25000000ull) ? (frameNs + marginNs) : 25000000ull;
+        uint64_t wd = 0;
+        nanoseconds_to_absolutetime(wdNs, &wd);
+        return wd;
     }
     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
     static void fenceWakeCallback(void *ctx) {
@@ -2720,8 +2729,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         { StandbySpinGuard guard(gBlankIntentLock); physOff=gPhysicalStandbyOff || gStandbyEntryPending || gBlankIntentStandbyOff; }
         const bool hwReady=!panelPowerOff && !standbyRequested && !systemSleepingNow() && !physOff && displayMmioReady();
         if(gopHwVblank && hwReady && armVblankFor(vblankOwnerId,true)) {
-            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
-            vsyncTimer->wakeAtTime(mach_absolute_time()+wd);
+            vsyncTimer->wakeAtTime(mach_absolute_time()+hwVblankWatchdogAbs());
         } else {
             vsyncTimer->wakeAtTime(vsyncNext);
         }
@@ -2766,11 +2774,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(gopHwVblank && hwReady && armVblankFor(vblankOwnerId,true)) {
             ++hwVblankWatchdogMisses;
             if(hwVblankWatchdogMisses>=2u) {
-                // HW VBlank stopped firing (e.g. faulted/stalled): preserve full refresh cadence instead of 40 Hz watchdog.
+                // HW VBlank stopped firing (e.g. faulted/stalled): preserve full refresh cadence instead of watchdog.
                 vsyncTimer->wakeAtTime(vsyncNext);
             } else {
-                uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
-                vsyncTimer->wakeAtTime(now+wd);
+                vsyncTimer->wakeAtTime(now+hwVblankWatchdogAbs());
             }
         } else {
             vsyncTimer->wakeAtTime(vsyncNext);
@@ -6052,7 +6059,7 @@ public:
             // swap validation rejects the new dimensions and the panel falls back to the boot framebuffer.
             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
                  setProperty("TimingElements",allTimings) && setProperty("PreferredTimingElements",timings) &&
-                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&
+                 publishActiveModeProperties(uint32_t(kDisplayTimingID+preferredIndex)) &&
                  setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&
                  setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&
                  setProperty("IOMFBDisableFlip",kOSBooleanTrue);
@@ -6188,25 +6195,56 @@ public:
     // Real Apple Silicon Macs report 0 (no color remap); a non-zero value makes QuartzCore's IOMFBDisplay::copy_surface()
     // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
     uint32_t colorRemapMode=0;
+    bool publishActiveModeProperties(uint32_t timingID) {
+        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        return setProperty("DisplayWidth",width,32) &&
+               setProperty("DisplayHeight",height,32) &&
+               setProperty("DPTimingModeId",timingID,32);
+    }
     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
         if(colorID!=kDisplayColorID)return kIOReturnBadArgument;
         const uint32_t index=timingID-uint32_t(kDisplayTimingID);
         if(index>=kDisplayTimingCount)return kIOReturnBadArgument;
         const uint32_t hz=kDisplayTimingModes[index].hz;
-        if(hz!=selectedRefreshHz()) {
-            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
-            if(!ops || !ops->setRefreshRate || !ops->setRefreshRate(ops->context,hz))return kIOReturnUnsupported;
-            __atomic_store_n(&panelRefreshHz,hz,__ATOMIC_RELEASE);
-            uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
-            vsyncHz=hz;if(interval)vsyncInterval=interval;
-            __atomic_store_n(&measuredPeriod,0ull,__ATOMIC_RELEASE);
-            periodEst.reset();lastConfirmedLatchAbs=0;vsyncPllAnchor=0;
-            if(vsyncTimer)native_legacy_set_refresh_properties(this);
+        const uint32_t prevHz=selectedRefreshHz();
+        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+        const bool needBackend=(hz!=prevHz) || (backendActive && ops && ops->setRefreshRate);
+        if(needBackend) {
+            if(!ops || !ops->setRefreshRate || !ops->setRefreshRate(ops->context,hz)) {
+                if(ops && ops->getRefreshRate) {
+                    const uint32_t liveHz=ops->getRefreshRate(ops->context);
+                    if(liveHz && liveHz!=prevHz) {
+                        __atomic_store_n(&panelRefreshHz,liveHz,__ATOMIC_RELEASE);
+                        uint64_t liveInterval=0;nanoseconds_to_absolutetime(1000000000ull/liveHz,&liveInterval);
+                        vsyncHz=liveHz;if(liveInterval)vsyncInterval=liveInterval;
+                        if(vsyncTimer)native_legacy_set_refresh_properties(this);
+                    }
+                }
+                return kIOReturnUnsupported;
+            }
+            if(hz!=prevHz) {
+                __atomic_store_n(&panelRefreshHz,hz,__ATOMIC_RELEASE);
+                uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
+                vsyncHz=hz;if(interval)vsyncInterval=interval;
+                __atomic_store_n(&measuredPeriod,0ull,__ATOMIC_RELEASE);
+                periodEst.reset();lastConfirmedLatchAbs=0;vsyncPllAnchor=0;
+                if(vsyncTimer) {
+                    native_legacy_set_refresh_properties(this);
+                    if(vsyncArmed) {
+                        const uint64_t now=mach_absolute_time();
+                        vsyncNext=now+vsyncInterval;
+                        if(gopHwVblank && hwVblankWatchdogMisses<2u) {
+                            vsyncTimer->wakeAtTime(now+hwVblankWatchdogAbs());
+                        } else {
+                            vsyncTimer->wakeAtTime(vsyncNext);
+                        }
+                    }
+                }
+            }
         }
         if(timingID!=selectedTimingID())__atomic_store_n(&gDisplayModeSwitchTime,mach_absolute_time(),__ATOMIC_RELEASE);
         __atomic_store_n(&panelTimingID,timingID,__ATOMIC_RELEASE);
-        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+        (void)publishActiveModeProperties(timingID);
         return kIOReturnSuccess;
     }
 #if defined(NATIVE_LEGACY_DIGITAL_MODE_BLOCK) && NATIVE_LEGACY_DIGITAL_MODE_BLOCK
@@ -6240,19 +6278,32 @@ public:
     IOReturn setGammaTable(void *) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}
     IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}
     IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}
+    static IOReturn dpuColorErrnoToIOReturn(int rc) {
+        if(rc==0)return kIOReturnSuccess;
+        if(rc==12)return kIOReturnNoMemory;
+        if(rc==22)return kIOReturnBadArgument;
+        return kIOReturnError;
+    }
     IOReturn getMatrix(uint32_t loc,void *mat) override {
         if(!legacyHwColorEnabled())return kIOReturnUnsupported;
-        if(&sheng_dpu9_get_matrix)return sheng_dpu9_get_matrix(loc,mat)==0?kIOReturnSuccess:kIOReturnBadArgument;
+        if(!mat)return kIOReturnBadArgument;
+        if(&sheng_dpu9_get_matrix)return dpuColorErrnoToIOReturn(sheng_dpu9_get_matrix(loc,mat));
+        static constexpr int64_t kUnityQ32[9]={
+            1LL<<32,0,0,
+            0,1LL<<32,0,
+            0,0,1LL<<32,
+        };
+        memcpy(mat,kUnityQ32,sizeof(kUnityQ32));
         return kIOReturnSuccess;
     }
     IOReturn setMatrix(uint32_t loc,const void *mat) override {
         if(!legacyHwColorEnabled())return kIOReturnUnsupported;
-        if(&sheng_dpu9_set_matrix)sheng_dpu9_set_matrix(loc,mat);
+        if(&sheng_dpu9_set_matrix)return dpuColorErrnoToIOReturn(sheng_dpu9_set_matrix(loc,mat));
         return kIOReturnSuccess;
     }
     IOReturn swapSetColorMatrix(void *mat,uint32_t func,uint32_t flags) override {
         if(!legacyHwColorEnabled())return kIOReturnUnsupported;
-        if(&sheng_dpu9_set_swap_matrix)sheng_dpu9_set_swap_matrix(mat,func,flags);
+        if(&sheng_dpu9_set_swap_matrix)return dpuColorErrnoToIOReturn(sheng_dpu9_set_swap_matrix(mat,func,flags));
         return kIOReturnSuccess;
     }
 #endif
