@@ -6215,11 +6215,11 @@ public:
         const bool timingChanged=(timingID!=0 && timingID!=prevTiming);
         if(hzChanged || forceResync) {
             __atomic_store_n(&panelRefreshHz,hz,__ATOMIC_RELEASE);
-            uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
-            vsyncHz=hz;if(interval)vsyncInterval=interval;
             __atomic_store_n(&measuredPeriod,0ull,__ATOMIC_RELEASE);
             periodEst.reset();lastConfirmedLatchAbs=0;vsyncPllAnchor=0;
             if(vsyncTimer) {
+                uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
+                vsyncHz=hz;if(interval)vsyncInterval=interval;
                 native_legacy_set_refresh_properties(this);
                 if(vsyncArmed) {
                     const uint64_t now=mach_absolute_time();
