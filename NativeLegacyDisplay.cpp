@@ -2785,6 +2785,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
     }
     void startVsync() {
+        if(!native_legacy_refresh_hz())return;
         unsigned hz=selectedRefreshHz();
         if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
         IOWorkLoop *loop=getWorkLoop();
@@ -6201,6 +6202,42 @@ public:
                setProperty("DisplayHeight",height,32) &&
                setProperty("DPTimingModeId",timingID,32);
     }
+    static uint32_t timingIDForHz(uint32_t hz) {
+        for(unsigned i=0;i<kDisplayTimingCount;++i) {
+            if(kDisplayTimingModes[i].hz==hz)return uint32_t(kDisplayTimingID+i);
+        }
+        return 0;
+    }
+    void commitRefreshRateState(uint32_t hz,uint32_t timingID,bool forceResync) {
+        const uint32_t prevHz=selectedRefreshHz();
+        const uint32_t prevTiming=selectedTimingID();
+        const bool hzChanged=(hz!=prevHz);
+        const bool timingChanged=(timingID!=0 && timingID!=prevTiming);
+        if(hzChanged || forceResync) {
+            __atomic_store_n(&panelRefreshHz,hz,__ATOMIC_RELEASE);
+            uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
+            vsyncHz=hz;if(interval)vsyncInterval=interval;
+            __atomic_store_n(&measuredPeriod,0ull,__ATOMIC_RELEASE);
+            periodEst.reset();lastConfirmedLatchAbs=0;vsyncPllAnchor=0;
+            if(vsyncTimer) {
+                native_legacy_set_refresh_properties(this);
+                if(vsyncArmed) {
+                    const uint64_t now=mach_absolute_time();
+                    vsyncNext=now+vsyncInterval;
+                    if(gopHwVblank && hwVblankWatchdogMisses<2u) {
+                        vsyncTimer->wakeAtTime(now+hwVblankWatchdogAbs());
+                    } else {
+                        vsyncTimer->wakeAtTime(vsyncNext);
+                    }
+                }
+            }
+        }
+        if(timingID) {
+            if(timingChanged)__atomic_store_n(&gDisplayModeSwitchTime,mach_absolute_time(),__ATOMIC_RELEASE);
+            __atomic_store_n(&panelTimingID,timingID,__ATOMIC_RELEASE);
+            (void)publishActiveModeProperties(timingID);
+        }
+    }
     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
         if(colorID!=kDisplayColorID)return kIOReturnBadArgument;
         const uint32_t index=timingID-uint32_t(kDisplayTimingID);
@@ -6213,38 +6250,17 @@ public:
             if(!ops || !ops->setRefreshRate || !ops->setRefreshRate(ops->context,hz)) {
                 if(ops && ops->getRefreshRate) {
                     const uint32_t liveHz=ops->getRefreshRate(ops->context);
-                    if(liveHz && liveHz!=prevHz) {
-                        __atomic_store_n(&panelRefreshHz,liveHz,__ATOMIC_RELEASE);
-                        uint64_t liveInterval=0;nanoseconds_to_absolutetime(1000000000ull/liveHz,&liveInterval);
-                        vsyncHz=liveHz;if(liveInterval)vsyncInterval=liveInterval;
-                        if(vsyncTimer)native_legacy_set_refresh_properties(this);
+                    if(liveHz) {
+                        const uint32_t liveTiming=timingIDForHz(liveHz);
+                        if(liveHz!=prevHz || (liveTiming && liveTiming!=selectedTimingID())) {
+                            commitRefreshRateState(liveHz,liveTiming,true);
+                        }
                     }
                 }
                 return kIOReturnUnsupported;
             }
-            if(hz!=prevHz) {
-                __atomic_store_n(&panelRefreshHz,hz,__ATOMIC_RELEASE);
-                uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
-                vsyncHz=hz;if(interval)vsyncInterval=interval;
-                __atomic_store_n(&measuredPeriod,0ull,__ATOMIC_RELEASE);
-                periodEst.reset();lastConfirmedLatchAbs=0;vsyncPllAnchor=0;
-                if(vsyncTimer) {
-                    native_legacy_set_refresh_properties(this);
-                    if(vsyncArmed) {
-                        const uint64_t now=mach_absolute_time();
-                        vsyncNext=now+vsyncInterval;
-                        if(gopHwVblank && hwVblankWatchdogMisses<2u) {
-                            vsyncTimer->wakeAtTime(now+hwVblankWatchdogAbs());
-                        } else {
-                            vsyncTimer->wakeAtTime(vsyncNext);
-                        }
-                    }
-                }
-            }
         }
-        if(timingID!=selectedTimingID())__atomic_store_n(&gDisplayModeSwitchTime,mach_absolute_time(),__ATOMIC_RELEASE);
-        __atomic_store_n(&panelTimingID,timingID,__ATOMIC_RELEASE);
-        (void)publishActiveModeProperties(timingID);
+        commitRefreshRateState(hz,timingID,needBackend && (hz!=prevHz || timingID!=selectedTimingID()));
         return kIOReturnSuccess;
     }
 #if defined(NATIVE_LEGACY_DIGITAL_MODE_BLOCK) && NATIVE_LEGACY_DIGITAL_MODE_BLOCK
